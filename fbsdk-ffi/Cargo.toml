@@ -1,0 +1,19 @@
+[package]
+name = "fbsdk-ffi"
+description = "FB-SDK C ABI（cdylib：句柄 API + 回调表 + POD 消息直传）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fbsdk-rt = { path = "../fbsdk-rt" }
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+jni = { version = "0.21", optional = true }
+
+[features]
+# Java JNI 绑定（符号并入同一 cdylib；Java 侧见 java/com/fbsdk/）
+jni = ["dep:jni"]

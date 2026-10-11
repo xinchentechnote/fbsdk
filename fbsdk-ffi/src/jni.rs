@@ -1,0 +1,258 @@
+//! Java JNI 绑定（feature = "jni"；符号并入同一 cdylib——与 C ABI 共享实现）。
+//!
+//! Java 侧：`com.fbsdk.FbTraderApi` / `com.fbsdk.TraderSpi`（见 java/com/fbsdk/）。
+//!
+//! 设计要点：
+//! * `nativeInit` 捕获 JavaVM + 创建 SPI 全局引用 + 解析方法 ID（一次完成）
+//! * 回调线程经 `attach_current_thread` 附加 JVM 后调用接口方法（原始类型签名——
+//!   避免 POJO 字段映射的 JNI 样板；Java 侧可再包装为对象）
+//! * `nativeDestroy` 释放全局引用；VM 关闭前 DestroyJavaVM 由 JVM 生命周期管理
+
+#![allow(non_snake_case)]
+
+use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
+use std::sync::OnceLock;
+
+static VM: OnceLock<JavaVM> = OnceLock::new();
+
+/// JNI SPI 桥：全局引用 + 预解析方法 ID。
+struct JniSpi {
+    vm: JavaVM,
+    spi: GlobalRef,
+    m_connected: JMethodID,
+    m_disconnected: JMethodID,
+    m_confirm: JMethodID,
+    m_trade: JMethodID,
+    m_cancel_reject: JMethodID,
+}
+
+impl JniSpi {
+    fn new(env: &mut JNIEnv, spi: &JObject) -> Result<Self, jni::errors::Error> {
+        let vm = env.get_java_vm()?;
+        let spi_ref = env.new_global_ref(spi)?;
+        let cls = env.get_object_class(spi)?;
+        Ok(JniSpi {
+            vm,
+            spi: spi_ref,
+            m_connected: env.get_method_id(&cls, "onFrontConnected", "()V")?,
+            m_disconnected: env.get_method_id(
+                &cls,
+                "onFrontDisconnected",
+                "(Ljava/lang/String;)V",
+            )?,
+            m_confirm: env.get_method_id(&cls, "onOrderConfirm", "(JJJJJJJIIIIIIIZ)V")?,
+            m_trade: env.get_method_id(
+                &cls,
+                "onTrade",
+                "(JJJJJJJJI IIIII)V".replace(" ", "").as_str(),
+            )?,
+            m_cancel_reject: env.get_method_id(&cls, "onCancelReject", "(JJJJIIIII)V")?,
+        })
+    }
+}
+
+impl fbsdk_rt::TraderSpi for JniSpi {
+    fn on_front_connected(&mut self) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(self.spi.as_obj(), "onFrontConnected", "()V", &[]);
+        }
+    }
+
+    fn on_disconnected(&mut self, reason: &str) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let jreason = env.new_string(reason).ok();
+            let null_obj = JObject::null();
+            let obj = jreason.map(|s| JObject::from(s)).unwrap_or(null_obj);
+            let _ = env.call_method(
+                self.spi.as_obj(),
+                "onFrontDisconnected",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&obj)],
+            );
+        }
+    }
+
+    fn on_order_confirm(&mut self, c: &fcp_proto::business::order_confirm::OrderConfirm) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(
+                self.spi.as_obj(),
+                "onOrderConfirm",
+                "(JJJJJJJIIIIIIIZ)V",
+                &[
+                    JValue::Long(c.seq_num as i64),
+                    JValue::Long(c.transact_time.as_nanos()),
+                    JValue::Long(c.cl_ord_id.get() as i64),
+                    JValue::Long(c.orig_cl_ord_id.map_or(0, |v| v.get()) as i64),
+                    JValue::Long(c.order_qty),
+                    JValue::Long(c.leaves_qty),
+                    JValue::Long(0), // 占位：cum_qty 确认报文未携带
+                    JValue::Int(c.exec_type.raw() as i32),
+                    JValue::Int(c.ord_status.raw() as i32),
+                    JValue::Int(c.security_id.get() as i32),
+                    JValue::Int(c.market.raw() as i32),
+                    JValue::Int(c.side.raw() as i32),
+                    JValue::Int(c.ord_rej_reason.unwrap_or(0) as i32),
+                    JValue::Bool(u8::from(c.ord_rej_reason.is_some()) as jni::sys::jboolean),
+                ],
+            );
+        }
+    }
+
+    fn on_trade(&mut self, t: &fcp_proto::business::trade::Trade) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(
+                self.spi.as_obj(),
+                "onTrade",
+                "(JJJJJJJJIIIII)V".replace(" ", "").as_str(),
+                &[
+                    JValue::Long(t.seq_num as i64),
+                    JValue::Long(t.transact_time.as_nanos()),
+                    JValue::Long(t.cl_ord_id.get() as i64),
+                    JValue::Long(t.exec_id.get() as i64),
+                    JValue::Long(t.last_qty),
+                    JValue::Long(t.cum_qty),
+                    JValue::Long(t.leaves_qty),
+                    JValue::Long(t.last_px.mantissa),
+                    JValue::Int(t.last_px.scale as i32),
+                    JValue::Int(t.security_id.get() as i32),
+                    JValue::Int(t.market.raw() as i32),
+                    JValue::Int(t.side.raw() as i32),
+                    JValue::Int(t.ord_status.raw() as i32),
+                ],
+            );
+        }
+    }
+
+    fn on_cancel_reject(&mut self, r: &fcp_proto::business::cancel_reject::CancelReject) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(
+                self.spi.as_obj(),
+                "onCancelReject",
+                "(JJJJIIIII)V",
+                &[
+                    JValue::Long(r.seq_num as i64),
+                    JValue::Long(r.transact_time.as_nanos()),
+                    JValue::Long(r.cl_ord_id.get() as i64),
+                    JValue::Long(r.orig_cl_ord_id.get() as i64),
+                    JValue::Int(r.cxl_rej_reason as i32),
+                    JValue::Int(r.ord_status.raw() as i32),
+                    JValue::Int(r.market.raw() as i32),
+                    JValue::Int(r.security_id.get() as i32),
+                    JValue::Int(0),
+                ],
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 导出：Java_com_fbsdk_FbTraderApi_nativeXxx
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeCreate(
+    _env: &mut JNIEnv,
+    _cls: JClass,
+) -> i64 {
+    let handle = unsafe { super::create_handle_internal() };
+    handle as i64
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeDestroy(
+    _env: &mut JNIEnv,
+    _cls: JClass,
+    handle: i64,
+) {
+    unsafe { super::destroy_handle_internal(handle) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
+    env: &mut JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: i64,
+    addr: JString<'local>,
+    spi: JObject<'local>,
+) -> i32 {
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(_) => return super::FB_ERR_SEND_FAILED,
+    };
+    let _ = VM.set(vm);
+    let addr: String = match env.get_string(&addr) {
+        Ok(s) => s.to_string_lossy().into_owned(),
+        Err(_) => return super::FB_ERR_NULL_HANDLE,
+    };
+    let bridge = match JniSpi::new(env, &spi) {
+        Ok(b) => b,
+        Err(_) => return super::FB_ERR_SEND_FAILED,
+    };
+    unsafe { super::init_internal(handle, &addr, Box::new(bridge)) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeJoin(
+    _env: &mut JNIEnv,
+    _cls: JClass,
+    handle: i64,
+) {
+    unsafe { super::join_internal(handle) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderInsert(
+    _env: &mut JNIEnv,
+    _cls: JClass,
+    handle: i64,
+    seq: i64,
+    cl_ord_id: i64,
+    qty: i64,
+    px_mantissa: i64,
+    px_scale: i8,
+    security_id: i32,
+    account_id: i32,
+    market: i8,
+    side: i8,
+    ord_type: i8,
+) -> i32 {
+    let order = fcp_proto::business::new_order_single::NewOrderSingle {
+        seq_num: seq as u64,
+        cl_ord_id: fcp_proto::types::ClOrdID::new(cl_ord_id as u64),
+        order_qty: qty,
+        price: flexbin::Decimal::new(px_mantissa, px_scale),
+        security_id: fcp_proto::types::SecurityID::new(security_id as u32),
+        account_id: fcp_proto::types::AccountID::new(account_id as u32),
+        market: fcp_proto::types::Market::from_raw(market as u8),
+        side: fcp_proto::types::Side::from_raw(side as u8),
+        ord_type: fcp_proto::types::OrdType::from_raw(ord_type as u8),
+        time_in_force: None,
+    };
+    unsafe { super::req_insert_internal(handle, order) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderCancel(
+    _env: &mut JNIEnv,
+    _cls: JClass,
+    handle: i64,
+    seq: i64,
+    cl_ord_id: i64,
+    orig_cl_ord_id: i64,
+    security_id: i32,
+    account_id: i32,
+    market: i8,
+    side: i8,
+) -> i32 {
+    let cancel = fcp_proto::business::order_cancel::OrderCancel {
+        seq_num: seq as u64,
+        cl_ord_id: fcp_proto::types::ClOrdID::new(cl_ord_id as u64),
+        orig_cl_ord_id: fcp_proto::types::ClOrdID::new(orig_cl_ord_id as u64),
+        security_id: fcp_proto::types::SecurityID::new(security_id as u32),
+        account_id: fcp_proto::types::AccountID::new(account_id as u32),
+        market: fcp_proto::types::Market::from_raw(market as u8),
+        side: fcp_proto::types::Side::from_raw(side as u8),
+    };
+    unsafe { super::req_cancel_internal(handle, cancel) }
+}

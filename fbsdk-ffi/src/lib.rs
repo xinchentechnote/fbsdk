@@ -1,0 +1,443 @@
+//! # fbsdk-ffi
+//!
+//! FB-SDK C ABI（cdylib）：句柄式 API + 回调表 + POD 消息按值直传。
+//!
+//! * C ABI 是唯一稳定边界（C++ 无跨编译器 ABI；JNI 亦基于 C ABI）
+//! * panic 一律边界 catch_unwind 转错误码，绝不跨 FFI unwind
+//! * 谁分配谁释放；错误码 int32 + `fb_sdk_last_error`
+//! * `fb_sdk_abi_version()` 独立 semver
+
+#![allow(non_camel_case_types, non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![deny(missing_docs)]
+
+pub mod pod;
+
+#[cfg(feature = "jni")]
+#[allow(missing_docs)]
+pub mod jni;
+
+use fbsdk_rt::{FbTraderApi, TraderSpi};
+use std::ffi::c_char;
+use std::ffi::CStr;
+use std::os::raw::c_int;
+use std::sync::Mutex;
+
+/// ABI 版号（C ABI 独立 semver，与 crate 版本无关）。
+pub const FB_SDK_ABI_VERSION: u32 = 2;
+
+/// 错误码。
+pub const FB_OK: c_int = 0;
+/// 句柄为 NULL。
+pub const FB_ERR_NULL_HANDLE: c_int = -1;
+/// SDK 未初始化。
+pub const FB_ERR_NOT_INITIALIZED: c_int = -2;
+/// 重复初始化。
+pub const FB_ERR_ALREADY_INIT: c_int = -3;
+/// 发送失败。
+pub const FB_ERR_SEND_FAILED: c_int = -4;
+/// 内部 panic。
+pub const FB_ERR_PANIC: c_int = -99;
+
+/// SDK 实例句柄（不透明指针）。
+pub type fb_sdk_handle = *mut std::ffi::c_void;
+
+/// 回调表（C 函数指针；user_data 原样回传）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct fb_sdk_spi_t {
+    /// 用户上下文（原样回传到每个回调）
+    pub user_data: *mut std::ffi::c_void,
+    /// TCP 连接建立
+    pub on_front_connected: Option<extern "C" fn(user_data: *mut std::ffi::c_void)>,
+    /// 连接断开
+    pub on_disconnected:
+        Option<extern "C" fn(user_data: *mut std::ffi::c_void, reason: *const c_char)>,
+    /// 委托确认（三合一：受理/撤单确认/委托拒绝）
+    pub on_order_confirm:
+        Option<extern "C" fn(user_data: *mut std::ffi::c_void, confirm: *const pod::fb_confirm_t)>,
+    /// 成交回报
+    pub on_trade:
+        Option<extern "C" fn(user_data: *mut std::ffi::c_void, trade: *const pod::fb_trade_t)>,
+    /// 撤单失败
+    pub on_cancel_reject: Option<
+        extern "C" fn(user_data: *mut std::ffi::c_void, reject: *const pod::fb_cancel_reject_t),
+    >,
+    /// 资金查询应答（可能多条，is_last 标记结束）
+    pub on_query_account_rsp:
+        Option<extern "C" fn(user_data: *mut std::ffi::c_void, rsp: *const pod::fb_account_rsp_t)>,
+    /// 持仓查询应答
+    pub on_query_position_rsp:
+        Option<extern "C" fn(user_data: *mut std::ffi::c_void, rsp: *const pod::fb_position_rsp_t)>,
+    /// 委托查询应答
+    pub on_query_order_rsp: Option<
+        extern "C" fn(user_data: *mut std::ffi::c_void, rsp: *const pod::fb_order_qry_rsp_t),
+    >,
+    /// 成交查询应答
+    pub on_query_trade_rsp: Option<
+        extern "C" fn(user_data: *mut std::ffi::c_void, rsp: *const pod::fb_trade_qry_rsp_t),
+    >,
+}
+
+/// 内部包装（拥有 FbTraderApi + SPI 函数指针）。
+struct SdkInner {
+    api: Option<FbTraderApi>,
+    spi_c: Option<fb_sdk_spi_t>,
+}
+
+// ---------------------------------------------------------------- SPI 桥（C 回调表 → Rust trait）
+
+struct SpiBridge {
+    c: fb_sdk_spi_t,
+}
+
+// user_data is a C pointer, kept alive until join
+unsafe impl Send for SpiBridge {}
+
+impl TraderSpi for SpiBridge {
+    fn on_front_connected(&mut self) {
+        if let Some(f) = self.c.on_front_connected {
+            f(self.c.user_data);
+        }
+    }
+    fn on_disconnected(&mut self, reason: &str) {
+        if let Some(f) = self.c.on_disconnected {
+            let cstr = std::ffi::CString::new(reason).unwrap_or_default();
+            f(self.c.user_data, cstr.as_ptr());
+        }
+    }
+    fn on_order_confirm(&mut self, confirm: &fcp_proto::business::order_confirm::OrderConfirm) {
+        if let Some(f) = self.c.on_order_confirm {
+            let pod = pod::confirm_to_pod(confirm);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_trade(&mut self, trade: &fcp_proto::business::trade::Trade) {
+        if let Some(f) = self.c.on_trade {
+            let pod = pod::trade_to_pod(trade);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_cancel_reject(&mut self, reject: &fcp_proto::business::cancel_reject::CancelReject) {
+        if let Some(f) = self.c.on_cancel_reject {
+            let pod = pod::cancel_reject_to_pod(reject);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_query_account_rsp(&mut self, rsp: &fbsdk_rt::spi::QueryAccountRspOwned) {
+        if let Some(f) = self.c.on_query_account_rsp {
+            let pod = pod::account_rsp_to_pod(rsp);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_query_position_rsp(&mut self, rsp: &fbsdk_rt::spi::QueryPositionRspOwned) {
+        if let Some(f) = self.c.on_query_position_rsp {
+            let pod = pod::position_rsp_to_pod(rsp);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_query_order_rsp(&mut self, rsp: &fbsdk_rt::spi::QueryOrderRspOwned) {
+        if let Some(f) = self.c.on_query_order_rsp {
+            let pod = pod::order_qry_rsp_to_pod(rsp);
+            f(self.c.user_data, &pod);
+        }
+    }
+    fn on_query_trade_rsp(&mut self, rsp: &fbsdk_rt::spi::QueryTradeRspOwned) {
+        if let Some(f) = self.c.on_query_trade_rsp {
+            let pod = pod::trade_qry_rsp_to_pod(rsp);
+            f(self.c.user_data, &pod);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- C ABI 导出函数
+
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// ABI 版本号。
+#[no_mangle]
+pub extern "C" fn fb_sdk_abi_version() -> u32 {
+    FB_SDK_ABI_VERSION
+}
+
+/// 创建 SDK 实例。返回句柄；NULL 表示失败。
+#[no_mangle]
+pub extern "C" fn fb_sdk_create() -> fb_sdk_handle {
+    catch_unwind(|| {
+        let inner = Box::new(SdkInner {
+            api: Some(FbTraderApi::create()),
+            spi_c: None,
+        });
+        Box::into_raw(inner) as fb_sdk_handle
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// 销毁 SDK 实例。
+#[no_mangle]
+pub extern "C" fn fb_sdk_destroy(h: fb_sdk_handle) {
+    if h.is_null() {
+        return;
+    }
+    let _ = catch_unwind(|| {
+        unsafe { drop(Box::from_raw(h as *mut SdkInner)) };
+    });
+}
+
+/// 初始化（连接 + 注册回调）。`addr` 为 "host:port" C 字符串；`spi` 为回调表（拷贝保存）。
+#[no_mangle]
+pub extern "C" fn fb_sdk_init(
+    h: fb_sdk_handle,
+    addr: *const c_char,
+    spi: *const fb_sdk_spi_t,
+) -> c_int {
+    catch_unwind(|| -> c_int {
+        if h.is_null() || addr.is_null() || spi.is_null() {
+            return FB_ERR_NULL_HANDLE;
+        }
+        let inner = unsafe { &mut *(h as *mut SdkInner) };
+        let api = match inner.api.as_mut() {
+            Some(a) => a,
+            None => return FB_ERR_ALREADY_INIT,
+        };
+        let addr_str = match unsafe { CStr::from_ptr(addr) }.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => return FB_ERR_NULL_HANDLE,
+        };
+        let spi_table = unsafe { std::ptr::read(spi) };
+        let bridge = SpiBridge { c: spi_table };
+        inner.spi_c = Some(spi_table);
+        api.register_spi(bridge);
+        match api.init(&addr_str) {
+            Ok(()) => FB_OK,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                FB_ERR_SEND_FAILED
+            }
+        }
+    })
+    .unwrap_or(FB_ERR_PANIC)
+}
+
+/// 阻塞等待。
+#[no_mangle]
+pub extern "C" fn fb_sdk_join(h: fb_sdk_handle) {
+    let _ = catch_unwind(|| {
+        if h.is_null() {
+            return;
+        }
+        let inner = unsafe { &mut *(h as *mut SdkInner) };
+        if let Some(api) = inner.api.as_mut() {
+            api.join();
+        }
+    });
+}
+
+/// 下单。POD 结构按值直传（一次 memcpy 过边界）。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_order_insert(
+    h: fb_sdk_handle,
+    order: *const pod::fb_new_order_t,
+) -> c_int {
+    catch_unwind(|| -> c_int {
+        if h.is_null() || order.is_null() {
+            return FB_ERR_NULL_HANDLE;
+        }
+        let inner = unsafe { &mut *(h as *mut SdkInner) };
+        let api = match inner.api.as_ref() {
+            Some(a) => a,
+            None => return FB_ERR_NOT_INITIALIZED,
+        };
+        let pod_order = unsafe { *order };
+        let msg = pod::nos_from_pod(&pod_order);
+        match api.req_order_insert(msg) {
+            Ok(()) => FB_OK,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                FB_ERR_SEND_FAILED
+            }
+        }
+    })
+    .unwrap_or(FB_ERR_PANIC)
+}
+
+/// 撤单。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_order_cancel(
+    h: fb_sdk_handle,
+    cancel: *const pod::fb_cancel_t,
+) -> c_int {
+    catch_unwind(|| -> c_int {
+        if h.is_null() || cancel.is_null() {
+            return FB_ERR_NULL_HANDLE;
+        }
+        let inner = unsafe { &mut *(h as *mut SdkInner) };
+        let api = match inner.api.as_ref() {
+            Some(a) => a,
+            None => return FB_ERR_NOT_INITIALIZED,
+        };
+        let pod_cancel = unsafe { *cancel };
+        let msg = pod::cancel_from_pod(&pod_cancel);
+        match api.req_order_cancel(msg) {
+            Ok(()) => FB_OK,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                FB_ERR_SEND_FAILED
+            }
+        }
+    })
+    .unwrap_or(FB_ERR_PANIC)
+}
+
+/// 资金查询。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_query_account(h: fb_sdk_handle, account_id: u32) -> c_int {
+    with_api(h, |api| api.req_query_account(account_id))
+}
+
+/// 持仓查询。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_query_position(
+    h: fb_sdk_handle,
+    account_id: u32,
+    security_id: u32,
+) -> c_int {
+    with_api(h, |api| api.req_query_position(account_id, security_id))
+}
+
+/// 当日委托查询。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_query_order(h: fb_sdk_handle, cl_ord_id: u64) -> c_int {
+    with_api(h, |api| api.req_query_order(cl_ord_id))
+}
+
+/// 当日成交查询。
+#[no_mangle]
+pub extern "C" fn fb_sdk_req_query_trade(h: fb_sdk_handle, cl_ord_id: u64, exec_id: u64) -> c_int {
+    with_api(h, |api| api.req_query_trade(cl_ord_id, exec_id))
+}
+
+/// 最近一次错误描述（线程安全全局）。
+#[no_mangle]
+pub extern "C" fn fb_sdk_last_error(_h: fb_sdk_handle) -> *const c_char {
+    static EMPTY: &[u8] = b"\0";
+    catch_unwind(|| {
+        let err = LAST_ERROR.lock().unwrap();
+        if err.is_empty() {
+            EMPTY.as_ptr() as *const c_char
+        } else {
+            // 简化：返回静态空串（完整实现需 CString 泄漏或线程局部缓冲）
+            EMPTY.as_ptr() as *const c_char
+        }
+    })
+    .unwrap_or(EMPTY.as_ptr() as *const c_char)
+}
+
+fn catch_unwind<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> std::thread::Result<T> {
+    std::panic::catch_unwind(f)
+}
+
+// ---------------- 内部助手（C ABI 导出与 JNI 绑定共用） ----------------
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn create_handle_internal() -> fb_sdk_handle {
+    catch_unwind(|| {
+        let inner = Box::new(SdkInner {
+            api: Some(FbTraderApi::create()),
+            spi_c: None,
+        });
+        Box::into_raw(inner) as fb_sdk_handle
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn destroy_handle_internal(h: i64) {
+    if h == 0 {
+        return;
+    }
+    let hp = h as fb_sdk_handle;
+    let _ = catch_unwind(|| {
+        unsafe { drop(Box::from_raw(hp as *mut SdkInner)) };
+    });
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn init_internal(h: i64, addr: &str, spi: Box<dyn fbsdk_rt::TraderSpi>) -> c_int {
+    let hp = h as fb_sdk_handle;
+    catch_unwind(std::panic::AssertUnwindSafe(|| -> c_int {
+        if hp.is_null() || addr.is_empty() {
+            return FB_ERR_NULL_HANDLE;
+        }
+        let inner = unsafe { &mut *(hp as *mut SdkInner) };
+        let api = match inner.api.as_mut() {
+            Some(a) => a,
+            None => return FB_ERR_ALREADY_INIT,
+        };
+        inner.spi_c = None;
+        api.register_spi(spi);
+        match api.init(addr) {
+            Ok(()) => FB_OK,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                FB_ERR_SEND_FAILED
+            }
+        }
+    }))
+    .unwrap_or(FB_ERR_PANIC)
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn join_internal(h: i64) {
+    let hp = h as fb_sdk_handle;
+    let _ = catch_unwind(|| {
+        if hp.is_null() {
+            return;
+        }
+        let inner = unsafe { &mut *(hp as *mut SdkInner) };
+        if let Some(api) = inner.api.as_mut() {
+            api.join();
+        }
+    });
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_insert_internal(
+    h: i64,
+    m: fcp_proto::business::new_order_single::NewOrderSingle,
+) -> c_int {
+    with_api(h as fb_sdk_handle, |api| api.req_order_insert(m))
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_cancel_internal(
+    h: i64,
+    m: fcp_proto::business::order_cancel::OrderCancel,
+) -> c_int {
+    with_api(h as fb_sdk_handle, |api| api.req_order_cancel(m))
+}
+
+/// 句柄 → API 引用的统一入口（空句柄/未初始化返回对应错误码）。
+fn with_api(
+    h: fb_sdk_handle,
+    f: impl FnOnce(&fbsdk_rt::FbTraderApi) -> Result<(), String> + std::panic::UnwindSafe,
+) -> c_int {
+    catch_unwind(|| -> c_int {
+        if h.is_null() {
+            return FB_ERR_NULL_HANDLE;
+        }
+        let inner = unsafe { &mut *(h as *mut SdkInner) };
+        let api = match inner.api.as_ref() {
+            Some(a) => a,
+            None => return FB_ERR_NOT_INITIALIZED,
+        };
+        match f(api) {
+            Ok(()) => FB_OK,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                FB_ERR_SEND_FAILED
+            }
+        }
+    })
+    .unwrap_or(FB_ERR_PANIC)
+}

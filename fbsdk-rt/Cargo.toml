@@ -1,0 +1,10 @@
+[package]
+name = "fbsdk-rt"
+description = "FB-SDK Trader SDK 运行时（CTP-like Api/Spi，IO/回调线程分离）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }

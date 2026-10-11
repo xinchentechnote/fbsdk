@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "fbsdk-rt",
+    "fbsdk-ffi",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
