@@ -49,3 +49,13 @@ jobs:
 
       - name: release build（LTO profile，含 cdylib）
         run: cargo build --workspace --release
+
+      # C 侧 ABI 锁：fb_sdk.h 的 _Static_assert 与 Rust tests/layout.rs 互为对拍，
+      # 不编译就永不执行——此处守住静默漂移
+      - name: C 头文件静态断言（C11）
+        run: clang -std=c11 -fsyntax-only fbsdk-ffi/include/fb_sdk.h
+
+      - name: C++ demo 编译（fb_sdk.h / fb_sdk.hpp + 链接 cdylib）
+        run: |
+          clang++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_demo.cpp \
+              -Ifbsdk-ffi/include -L target/release -lfbsdk_ffi -o cpp_demo
