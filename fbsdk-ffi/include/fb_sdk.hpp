@@ -15,6 +15,7 @@
 
 #pragma once
 #include "fb_sdk.h"
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -26,7 +27,10 @@ namespace fbsdk {
 struct FbDecimal {
     int64_t mantissa = 0;
     int8_t  scale = 0;
-    double  to_double() const { return static_cast<double>(mantissa); }
+    /// 定点值转 double：价格 = mantissa × 10^scale
+    double to_double() const {
+        return static_cast<double>(mantissa) * std::pow(10.0, static_cast<double>(scale));
+    }
 };
 
 struct FbOrderField {
