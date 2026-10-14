@@ -27,6 +27,7 @@ SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连�
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 cargo build --release        # LTO profile，产出 cdylib
+./scripts/build_cpp.sh       # C/C++ 接入产物打包：include + cdylib + demo → dist/
 ```
 
 ## 版本
