@@ -34,8 +34,8 @@ struct FbDecimal {
 };
 
 struct FbOrderField {
-    uint64_t seq_num = 0;
-    uint64_t cl_ord_id = 0;
+    uint64_t seq_num = 0;      // SDK 自动分配（填 0）
+    uint64_t cl_ord_id = 0;    // 调用方订单号，用于回报/查询关联
     int64_t  order_qty = 0;
     FbDecimal price{};
     uint32_t security_id = 0;
@@ -48,7 +48,7 @@ struct FbOrderField {
 };
 
 struct FbCancelField {
-    uint64_t seq_num = 0;
+    uint64_t seq_num = 0;      // SDK 自动分配（填 0）
     uint64_t cl_ord_id = 0;
     uint64_t orig_cl_ord_id = 0;
     uint32_t security_id = 0;

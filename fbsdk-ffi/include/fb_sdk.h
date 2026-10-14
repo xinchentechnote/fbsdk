@@ -52,7 +52,7 @@ _Static_assert(sizeof(fb_decimal_t) == 16, "fb_decimal_t ABI");
 _Static_assert(offsetof(fb_decimal_t, scale) == 8, "fb_decimal_t ABI");
 
 typedef struct fb_new_order {
-    uint64_t      seq_num;
+    uint64_t      seq_num;      /* 请求通道序号（SDK 自动分配，填 0） */
     uint64_t      cl_ord_id;
     int64_t       order_qty;
     fb_decimal_t  price;
@@ -120,7 +120,7 @@ typedef struct fb_cancel_reject {
 _Static_assert(sizeof(fb_cancel_reject_t) == 48, "fb_cancel_reject_t ABI");
 
 typedef struct fb_cancel {
-    uint64_t seq_num;
+    uint64_t seq_num;         /* 请求通道序号（SDK 自动分配，填 0） */
     uint64_t cl_ord_id;
     uint64_t orig_cl_ord_id;
     uint32_t security_id;

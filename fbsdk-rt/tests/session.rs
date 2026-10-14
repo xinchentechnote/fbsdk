@@ -57,32 +57,46 @@ impl TraderSpi for SpySpi {
     }
 }
 
-/// 从流上读出一个完整帧的原始字节；对端关闭返回 None。
-fn read_frame_raw(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Ok(Some(total)) = frame::frame_len(&buf) {
-            if buf.len() >= total {
-                return Some(buf.drain(..total).collect());
-            }
-        }
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
+/// 流式帧读取：跨调用保留半包缓冲（同一 TCP 段内的多帧不会被截断丢弃）。
+struct FrameReader<'a> {
+    stream: &'a mut TcpStream,
+    buf: Vec<u8>,
 }
 
-/// 读出下一帧指定类型的帧（跳过心跳等穿插帧），返回原始字节，由调用方解码。
-fn next_frame_raw(stream: &mut TcpStream, want_msg_type: u16) -> Option<Vec<u8>> {
-    let lim = Limits::default();
-    loop {
-        let raw = read_frame_raw(stream)?;
-        if let Ok(f) = frame::Frame::decode(&raw, &lim) {
-            if f.header.msg_type == want_msg_type {
-                return Some(raw);
+impl<'a> FrameReader<'a> {
+    fn new(stream: &'a mut TcpStream) -> Self {
+        FrameReader {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    /// 读出下一帧原始字节；对端关闭返回 None。
+    fn next_raw(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Ok(Some(total)) = frame::frame_len(&self.buf) {
+                if self.buf.len() >= total {
+                    return Some(self.buf.drain(..total).collect());
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let n = self.stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    /// 读出下一帧指定类型的帧（跳过心跳等穿插帧），返回原始字节，由调用方解码。
+    fn next_of_type(&mut self, want_msg_type: u16) -> Option<Vec<u8>> {
+        let lim = Limits::default();
+        loop {
+            let raw = self.next_raw()?;
+            if let Ok(f) = frame::Frame::decode(&raw, &lim) {
+                if f.header.msg_type == want_msg_type {
+                    return Some(raw);
+                }
             }
         }
     }
@@ -116,10 +130,12 @@ fn logon_auth_and_order_confirm_roundtrip() {
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let lim = Limits::default();
+        let mut fr = FrameReader::new(&mut stream);
 
         // 首帧必须是携带认证配置的 Logon
-        let raw =
-            next_frame_raw(&mut stream, fcp_proto::session::logon::MSG_TYPE).expect("logon frame");
+        let raw = fr
+            .next_of_type(fcp_proto::session::logon::MSG_TYPE)
+            .expect("logon frame");
         let f = frame::Frame::decode(&raw, &lim).unwrap();
         match decode(&f, &lim).unwrap() {
             Incoming::Session(SessionMsg::Logon(l)) => {
@@ -130,16 +146,20 @@ fn logon_auth_and_order_confirm_roundtrip() {
             other => panic!("expect logon, got {other:?}"),
         }
 
-        // 收到下单请求（fastpath 业务帧）→ 回 OrderConfirm
-        let raw = next_frame_raw(&mut stream, fcp_proto::business::new_order_single::MSG_TYPE)
-            .expect("order frame");
-        let f = frame::Frame::decode(&raw, &lim).unwrap();
-        match decode(&f, &lim).unwrap() {
-            Incoming::Business(FbSdkMsg::NewOrderSingle(nos)) => {
-                assert_eq!(nos.cl_ord_id.get(), 100000001);
-                assert_eq!(nos.order_qty, 100);
+        // 收到两笔下单请求（fastpath 业务帧）：seq_num 应由 SDK 自动分配为 1、2
+        for (want_seq, want_cl_ord_id) in [(1u64, 100000001u64), (2, 100000002)] {
+            let raw = fr
+                .next_of_type(fcp_proto::business::new_order_single::MSG_TYPE)
+                .expect("order frame");
+            let f = frame::Frame::decode(&raw, &lim).unwrap();
+            match decode(&f, &lim).unwrap() {
+                Incoming::Business(FbSdkMsg::NewOrderSingle(nos)) => {
+                    assert_eq!(nos.seq_num, want_seq, "seq_num should be sdk-assigned");
+                    assert_eq!(nos.cl_ord_id.get(), want_cl_ord_id);
+                    assert_eq!(nos.order_qty, 100);
+                }
+                other => panic!("expect new_order_single, got {other:?}"),
             }
-            other => panic!("expect new_order_single, got {other:?}"),
         }
         let confirm = OrderConfirm {
             seq_num: 1,
@@ -167,19 +187,21 @@ fn logon_auth_and_order_confirm_roundtrip() {
         "should receive on_front_connected"
     );
 
-    api.req_order_insert(NewOrderSingle {
-        seq_num: 1,
-        cl_ord_id: ClOrdID::new(100000001),
-        order_qty: 100,
-        price: Decimal::new(170055, -2),
-        security_id: SecurityID::new(600519),
-        account_id: AccountID::new(0),
-        market: Market::Sse,
-        side: Side::Buy,
-        ord_type: OrdType::Limit,
-        time_in_force: None,
-    })
-    .unwrap();
+    for cl_ord_id in [100000001u64, 100000002] {
+        api.req_order_insert(NewOrderSingle {
+            seq_num: 0, // SDK 自动分配
+            cl_ord_id: ClOrdID::new(cl_ord_id),
+            order_qty: 100,
+            price: Decimal::new(170055, -2),
+            security_id: SecurityID::new(600519),
+            account_id: AccountID::new(0),
+            market: Market::Sse,
+            side: Side::Buy,
+            ord_type: OrdType::Limit,
+            time_in_force: None,
+        })
+        .unwrap();
+    }
 
     assert!(
         wait_for(|| spi.has("confirm:100000001")),
@@ -200,7 +222,9 @@ fn report_gap_requests_resync_then_replays() {
         let (mut stream, _) = listener.accept().unwrap();
         let lim = Limits::default();
 
-        next_frame_raw(&mut stream, fcp_proto::session::logon::MSG_TYPE).expect("logon frame");
+        FrameReader::new(&mut stream)
+            .next_of_type(fcp_proto::session::logon::MSG_TYPE)
+            .expect("logon frame");
 
         // 先发 seq=2（跳过 1，制造缺口）
         let confirm2 = OrderConfirm {
@@ -213,7 +237,9 @@ fn report_gap_requests_resync_then_replays() {
         stream.write_all(&out).unwrap();
 
         // 客户端必须请求从 1 补发（ReportSync）
-        let raw = next_frame_raw(&mut stream, fcp_proto::session::report_sync::MSG_TYPE)
+        let mut fr = FrameReader::new(&mut stream);
+        let raw = fr
+            .next_of_type(fcp_proto::session::report_sync::MSG_TYPE)
             .expect("report_sync frame");
         let f = frame::Frame::decode(&raw, &lim).unwrap();
         match decode(&f, &lim).unwrap() {
@@ -271,7 +297,10 @@ fn reconnect_resumes_report_seq() {
 
         // 第一跳：Logon 续传序号应为配置初值 0，发 seq=1 后断开
         let (mut c1, _) = listener.accept().unwrap();
-        let raw = next_frame_raw(&mut c1, fcp_proto::session::logon::MSG_TYPE).expect("logon#1");
+        let mut fr1 = FrameReader::new(&mut c1);
+        let raw = fr1
+            .next_of_type(fcp_proto::session::logon::MSG_TYPE)
+            .expect("logon#1");
         let f = frame::Frame::decode(&raw, &lim).unwrap();
         match decode(&f, &lim).unwrap() {
             Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 0),
@@ -289,7 +318,10 @@ fn reconnect_resumes_report_seq() {
 
         // 第二跳：Logon 应携带已连续应用的回报序号 1，随后补发 seq=2
         let (mut c2, _) = listener.accept().unwrap();
-        let raw = next_frame_raw(&mut c2, fcp_proto::session::logon::MSG_TYPE).expect("logon#2");
+        let mut fr2 = FrameReader::new(&mut c2);
+        let raw = fr2
+            .next_of_type(fcp_proto::session::logon::MSG_TYPE)
+            .expect("logon#2");
         let f = frame::Frame::decode(&raw, &lim).unwrap();
         match decode(&f, &lim).unwrap() {
             Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 1),

@@ -324,7 +324,6 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderInsert(
     _env: &mut JNIEnv,
     _cls: JClass,
     handle: i64,
-    seq: i64,
     cl_ord_id: i64,
     qty: i64,
     px_mantissa: i64,
@@ -335,8 +334,9 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderInsert(
     side: i8,
     ord_type: i8,
 ) -> i32 {
+    // seq_num 由 rt 层 req_order_insert 自动分配，此处填 0 占位
     let order = fcp_proto::business::new_order_single::NewOrderSingle {
-        seq_num: seq as u64,
+        seq_num: 0,
         cl_ord_id: fcp_proto::types::ClOrdID::new(cl_ord_id as u64),
         order_qty: qty,
         price: flexbin::Decimal::new(px_mantissa, px_scale),
@@ -355,7 +355,6 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderCancel(
     _env: &mut JNIEnv,
     _cls: JClass,
     handle: i64,
-    seq: i64,
     cl_ord_id: i64,
     orig_cl_ord_id: i64,
     security_id: i32,
@@ -364,7 +363,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderCancel(
     side: i8,
 ) -> i32 {
     let cancel = fcp_proto::business::order_cancel::OrderCancel {
-        seq_num: seq as u64,
+        seq_num: 0, // SDK 自动分配
         cl_ord_id: fcp_proto::types::ClOrdID::new(cl_ord_id as u64),
         orig_cl_ord_id: fcp_proto::types::ClOrdID::new(orig_cl_ord_id as u64),
         security_id: fcp_proto::types::SecurityID::new(security_id as u32),

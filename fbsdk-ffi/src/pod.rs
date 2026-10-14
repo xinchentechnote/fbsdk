@@ -26,7 +26,7 @@ pub struct fb_decimal_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct fb_new_order_t {
-    /// 请求通道序号
+    /// 请求通道序号（SDK 自动分配，调用方填 0）
     pub seq_num: u64,
     /// SDK 订单号
     pub cl_ord_id: u64,
@@ -146,7 +146,7 @@ pub struct fb_cancel_reject_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct fb_cancel_t {
-    /// 请求通道序号
+    /// 请求通道序号（SDK 自动分配，调用方填 0）
     pub seq_num: u64,
     /// 本撤单请求编号
     pub cl_ord_id: u64,

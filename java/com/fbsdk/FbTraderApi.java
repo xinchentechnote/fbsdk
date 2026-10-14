@@ -55,20 +55,23 @@ public final class FbTraderApi {
         nativeJoin(handle);
     }
 
-    /** 报单（价格 = mantissa × 10^scale，如 1700.55 → mantissa=170055, scale=-2）。 */
-    public int reqOrderInsert(long seqNum, long clOrdId, long qty,
+    /**
+     * 报单（价格 = mantissa × 10^scale，如 1700.55 → mantissa=170055, scale=-2）。
+     * 请求序号由 SDK 自动分配；clOrdId 为调用方订单号，用于回报/查询关联。
+     */
+    public int reqOrderInsert(long clOrdId, long qty,
                               long pxMantissa, int pxScale,
                               int securityId, int accountId,
                               int market, int side, int ordType) {
-        return nativeReqOrderInsert(handle, seqNum, clOrdId, qty,
+        return nativeReqOrderInsert(handle, clOrdId, qty,
                 pxMantissa, (byte) pxScale, securityId, accountId,
                 (byte) market, (byte) side, (byte) ordType);
     }
 
-    /** 撤单。 */
-    public int reqOrderCancel(long seqNum, long clOrdId, long origClOrdId,
+    /** 撤单（请求序号由 SDK 自动分配）。 */
+    public int reqOrderCancel(long clOrdId, long origClOrdId,
                               int securityId, int accountId, int market, int side) {
-        return nativeReqOrderCancel(handle, seqNum, clOrdId, origClOrdId,
+        return nativeReqOrderCancel(handle, clOrdId, origClOrdId,
                 securityId, accountId, (byte) market, (byte) side);
     }
 
@@ -104,10 +107,10 @@ public final class FbTraderApi {
     private native int nativeInit(long handle, String addr, String clientId, String token,
                                   int heartBtInt, long lastReportSeq, TraderSpi spi);
     private native void nativeJoin(long handle);
-    private native int nativeReqOrderInsert(long handle, long seq, long clOrdId, long qty,
+    private native int nativeReqOrderInsert(long handle, long clOrdId, long qty,
                                             long pxMantissa, byte pxScale, int securityId,
                                             int accountId, byte market, byte side, byte ordType);
-    private native int nativeReqOrderCancel(long handle, long seq, long clOrdId, long origClOrdId,
+    private native int nativeReqOrderCancel(long handle, long clOrdId, long origClOrdId,
                                             int securityId, int accountId, byte market, byte side);
     private native int nativeReqQueryAccount(long handle, int accountId);
     private native int nativeReqQueryPosition(long handle, int accountId, int securityId);

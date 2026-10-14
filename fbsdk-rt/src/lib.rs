@@ -189,8 +189,10 @@ impl FbTraderApi {
         }
     }
 
-    /// 下单。
-    pub fn req_order_insert(&self, order: NewOrderSingle) -> Result<(), String> {
+    /// 下单。`seq_num` 由 SDK 自动分配（传入值被覆盖）；`cl_ord_id` 为调用方
+    /// 订单号，用于回报/查询关联。
+    pub fn req_order_insert(&self, mut order: NewOrderSingle) -> Result<(), String> {
+        order.seq_num = self.next_seq();
         self.req_tx
             .as_ref()
             .ok_or("未 init")?
@@ -198,8 +200,9 @@ impl FbTraderApi {
             .map_err(|e| e.to_string())
     }
 
-    /// 撤单。
-    pub fn req_order_cancel(&self, cancel: OrderCancel) -> Result<(), String> {
+    /// 撤单。`seq_num` 由 SDK 自动分配（传入值被覆盖）。
+    pub fn req_order_cancel(&self, mut cancel: OrderCancel) -> Result<(), String> {
+        cancel.seq_num = self.next_seq();
         self.req_tx
             .as_ref()
             .ok_or("未 init")?
@@ -207,7 +210,7 @@ impl FbTraderApi {
             .map_err(|e| e.to_string())
     }
 
-    /// 下一出向序号。
+    /// 下一出向请求序号（req_* 内部自动分配，供调用方对账/预期用）。
     pub fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }

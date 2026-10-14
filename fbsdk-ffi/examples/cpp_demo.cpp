@@ -62,9 +62,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 报单（CTP 风格：字段结构体 + Req 调用）
+    // 报单（CTP 风格：字段结构体 + Req 调用；seq_num 由 SDK 自动分配）
     FbOrderField order{};
-    order.seq_num = 1;
     order.cl_ord_id = 100000001;
     order.order_qty = 100;
     order.price = FbDecimal{170055, -2}; // 1700.55
