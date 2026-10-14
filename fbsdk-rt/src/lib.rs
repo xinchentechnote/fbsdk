@@ -107,8 +107,17 @@ impl FbTraderApi {
         self.spi = Some(Box::new(spi));
     }
 
-    /// 启动（连接 → 登录 → 交易循环）。阻塞直至连接建立。
+    /// 是否已 init（join/drop 之后为 false，可重新 register + init）。
+    pub fn is_initialized(&self) -> bool {
+        self.req_tx.is_some()
+    }
+
+    /// 启动（连接 → 登录 → 交易循环）。**立即返回**，不阻塞；
+    /// 连接结果经 `on_front_connected` / `on_disconnected` 回调通知。
     pub fn init(&mut self, addr: &str) -> Result<(), String> {
+        if self.is_initialized() {
+            return Err("已初始化，禁止重复 init".into());
+        }
         let addr = addr.to_string();
         let spi = self.spi.take().ok_or("必须先 register_spi")?;
         let (req_tx, req_rx) = std::sync::mpsc::channel::<Req>();
@@ -138,12 +147,16 @@ impl FbTraderApi {
         Ok(())
     }
 
-    /// 阻塞等待（CTP 同款）。
+    /// 阻塞等待会话结束（CTP Join 同款：**被动**等待断线/对端关闭，不主动停止
+    /// SDK）。主动停止请直接 drop 实例（Drop 内部触发关停）。
+    ///
+    /// 不可在 SPI 回调线程上调用——会 join 回调线程自身而死锁。
     pub fn join(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
         if let Some(t) = self.io.take() {
             let _ = t.join();
         }
+        // io 已退出：关闭请求通道令写线程退出
+        self.req_tx = None;
         if let Some(t) = self.writer.take() {
             let _ = t.join();
         }
@@ -209,6 +222,15 @@ impl FbTraderApi {
             .ok_or("未 init")?
             .send(Req::QueryTrade(cl_ord_id, exec_id))
             .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for FbTraderApi {
+    fn drop(&mut self) {
+        // 触发关停但不 join：可能正在回调线程上被 drop，join 自身会死锁；
+        // 各线程在 shutdown 置位/请求通道关闭后随即自行退出。
+        self.shutdown.store(true, Ordering::Release);
+        self.req_tx = None;
     }
 }
 

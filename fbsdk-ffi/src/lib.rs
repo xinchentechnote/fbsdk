@@ -200,6 +200,9 @@ pub extern "C" fn fb_sdk_init(
             Some(a) => a,
             None => return FB_ERR_ALREADY_INIT,
         };
+        if api.is_initialized() {
+            return FB_ERR_ALREADY_INIT;
+        }
         let addr_str = match unsafe { CStr::from_ptr(addr) }.to_str() {
             Ok(s) => s.to_string(),
             Err(_) => return FB_ERR_NULL_HANDLE,
@@ -389,6 +392,9 @@ pub(crate) fn init_internal(h: i64, addr: &str, spi: Box<dyn fbsdk_rt::TraderSpi
                 Some(a) => a,
                 None => return FB_ERR_ALREADY_INIT,
             };
+            if api.is_initialized() {
+                return FB_ERR_ALREADY_INIT;
+            }
             inner.spi_c = None;
             api.register_spi(spi);
             api.init(addr)
@@ -470,8 +476,11 @@ fn with_api(
         let inner = unsafe { &mut *(h as *mut SdkInner) };
         let r = {
             let api = match inner.api.as_ref() {
-                Some(a) => a,
-                None => return FB_ERR_NOT_INITIALIZED,
+                Some(a) if a.is_initialized() => a,
+                _ => {
+                    inner.last_error = "SDK 未初始化（先 fb_sdk_init）".into();
+                    return FB_ERR_NOT_INITIALIZED;
+                }
             };
             f(api)
         };
@@ -500,9 +509,9 @@ mod tests {
         let empty = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
         assert_eq!(empty, "");
 
-        // 未 init 的请求 → 错误码 + 可读的错误描述
+        // 未 init 的请求 → NOT_INITIALIZED + 可读的错误描述
         let rc = fb_sdk_req_query_account(h, 0);
-        assert_eq!(rc, FB_ERR_SEND_FAILED);
+        assert_eq!(rc, FB_ERR_NOT_INITIALIZED);
         let p = fb_sdk_last_error(h);
         let msg = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
         assert!(msg.contains("init"), "unexpected last_error: {msg}");

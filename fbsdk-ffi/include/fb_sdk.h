@@ -202,6 +202,8 @@ uint32_t fb_sdk_abi_version(void);
 fb_sdk_handle fb_sdk_create(void);
 void fb_sdk_destroy(fb_sdk_handle h);
 int32_t fb_sdk_init(fb_sdk_handle h, const char *addr, const fb_sdk_spi_t *spi);
+/* 阻塞等待会话结束（被动等待断线，不主动关停；主动停止用 fb_sdk_destroy）。
+ * 不可在回调线程上调用。 */
 void fb_sdk_join(fb_sdk_handle h);
 int32_t fb_sdk_req_order_insert(fb_sdk_handle h, const fb_new_order_t *order);
 int32_t fb_sdk_req_order_cancel(fb_sdk_handle h, const fb_cancel_t *cancel);
