@@ -21,7 +21,6 @@ use fbsdk_rt::{FbTraderApi, TraderSpi};
 use std::ffi::c_char;
 use std::ffi::CStr;
 use std::os::raw::c_int;
-use std::sync::Mutex;
 
 /// ABI 版号（C ABI 独立 semver，与 crate 版本无关）。
 pub const FB_SDK_ABI_VERSION: u32 = 2;
@@ -83,6 +82,8 @@ pub struct fb_sdk_spi_t {
 struct SdkInner {
     api: Option<FbTraderApi>,
     spi_c: Option<fb_sdk_spi_t>,
+    /// 最近一次失败的错误描述（`fb_sdk_last_error` 读取）
+    last_error: String,
 }
 
 // ---------------------------------------------------------------- SPI 桥（C 回调表 → Rust trait）
@@ -152,8 +153,6 @@ impl TraderSpi for SpiBridge {
 
 // ---------------------------------------------------------------- C ABI 导出函数
 
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-
 /// ABI 版本号。
 #[no_mangle]
 pub extern "C" fn fb_sdk_abi_version() -> u32 {
@@ -167,6 +166,7 @@ pub extern "C" fn fb_sdk_create() -> fb_sdk_handle {
         let inner = Box::new(SdkInner {
             api: Some(FbTraderApi::create()),
             spi_c: None,
+            last_error: String::new(),
         });
         Box::into_raw(inner) as fb_sdk_handle
     })
@@ -208,10 +208,11 @@ pub extern "C" fn fb_sdk_init(
         let bridge = SpiBridge { c: spi_table };
         inner.spi_c = Some(spi_table);
         api.register_spi(bridge);
-        match api.init(&addr_str) {
+        let r = api.init(&addr_str);
+        match r {
             Ok(()) => FB_OK,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap() = e;
+                inner.last_error = e;
                 FB_ERR_SEND_FAILED
             }
         }
@@ -250,10 +251,11 @@ pub extern "C" fn fb_sdk_req_order_insert(
         };
         let pod_order = unsafe { *order };
         let msg = pod::nos_from_pod(&pod_order);
-        match api.req_order_insert(msg) {
+        let r = api.req_order_insert(msg);
+        match r {
             Ok(()) => FB_OK,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap() = e;
+                inner.last_error = e;
                 FB_ERR_SEND_FAILED
             }
         }
@@ -278,10 +280,11 @@ pub extern "C" fn fb_sdk_req_order_cancel(
         };
         let pod_cancel = unsafe { *cancel };
         let msg = pod::cancel_from_pod(&pod_cancel);
-        match api.req_order_cancel(msg) {
+        let r = api.req_order_cancel(msg);
+        match r {
             Ok(()) => FB_OK,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap() = e;
+                inner.last_error = e;
                 FB_ERR_SEND_FAILED
             }
         }
@@ -317,20 +320,30 @@ pub extern "C" fn fb_sdk_req_query_trade(h: fb_sdk_handle, cl_ord_id: u64, exec_
     with_api(h, |api| api.req_query_trade(cl_ord_id, exec_id))
 }
 
-/// 最近一次错误描述（线程安全全局）。
+/// 最近一次失败的操作描述（按句柄存储；`h` 为 NULL 或无错误时返回空串）。
+///
+/// 返回线程局部缓冲区指针，**有效期为同线程下一次调用本函数之前**；
+/// 需长期持有请自行拷贝。
 #[no_mangle]
-pub extern "C" fn fb_sdk_last_error(_h: fb_sdk_handle) -> *const c_char {
-    static EMPTY: &[u8] = b"\0";
-    catch_unwind(|| {
-        let err = LAST_ERROR.lock().unwrap();
-        if err.is_empty() {
-            EMPTY.as_ptr() as *const c_char
-        } else {
-            // 简化：返回静态空串（完整实现需 CString 泄漏或线程局部缓冲）
-            EMPTY.as_ptr() as *const c_char
+pub extern "C" fn fb_sdk_last_error(h: fb_sdk_handle) -> *const c_char {
+    thread_local! {
+        static BUF: std::cell::RefCell<std::ffi::CString> =
+            std::cell::RefCell::new(std::ffi::CString::new(String::new()).unwrap());
+    }
+    let msg = catch_unwind(|| {
+        if h.is_null() {
+            return String::new();
         }
+        // 只读访问 last_error；句柄生命周期由调用方保证
+        let inner = unsafe { &*(h as *const SdkInner) };
+        inner.last_error.clone()
     })
-    .unwrap_or(EMPTY.as_ptr() as *const c_char)
+    .unwrap_or_default();
+    BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        *buf = std::ffi::CString::new(msg).unwrap_or_default();
+        buf.as_ptr()
+    })
 }
 
 fn catch_unwind<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> std::thread::Result<T> {
@@ -345,6 +358,7 @@ pub(crate) fn create_handle_internal() -> fb_sdk_handle {
         let inner = Box::new(SdkInner {
             api: Some(FbTraderApi::create()),
             spi_c: None,
+            last_error: String::new(),
         });
         Box::into_raw(inner) as fb_sdk_handle
     })
@@ -370,16 +384,19 @@ pub(crate) fn init_internal(h: i64, addr: &str, spi: Box<dyn fbsdk_rt::TraderSpi
             return FB_ERR_NULL_HANDLE;
         }
         let inner = unsafe { &mut *(hp as *mut SdkInner) };
-        let api = match inner.api.as_mut() {
-            Some(a) => a,
-            None => return FB_ERR_ALREADY_INIT,
+        let r = {
+            let api = match inner.api.as_mut() {
+                Some(a) => a,
+                None => return FB_ERR_ALREADY_INIT,
+            };
+            inner.spi_c = None;
+            api.register_spi(spi);
+            api.init(addr)
         };
-        inner.spi_c = None;
-        api.register_spi(spi);
-        match api.init(addr) {
+        match r {
             Ok(()) => FB_OK,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap() = e;
+                inner.last_error = e;
                 FB_ERR_SEND_FAILED
             }
         }
@@ -451,17 +468,50 @@ fn with_api(
             return FB_ERR_NULL_HANDLE;
         }
         let inner = unsafe { &mut *(h as *mut SdkInner) };
-        let api = match inner.api.as_ref() {
-            Some(a) => a,
-            None => return FB_ERR_NOT_INITIALIZED,
+        let r = {
+            let api = match inner.api.as_ref() {
+                Some(a) => a,
+                None => return FB_ERR_NOT_INITIALIZED,
+            };
+            f(api)
         };
-        match f(api) {
+        match r {
             Ok(()) => FB_OK,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap() = e;
+                inner.last_error = e;
                 FB_ERR_SEND_FAILED
             }
         }
     })
     .unwrap_or(FB_ERR_PANIC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_error_roundtrip() {
+        let h = fb_sdk_create();
+        assert!(!h.is_null());
+
+        // 无错误 → 空串
+        let p = fb_sdk_last_error(h);
+        let empty = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
+        assert_eq!(empty, "");
+
+        // 未 init 的请求 → 错误码 + 可读的错误描述
+        let rc = fb_sdk_req_query_account(h, 0);
+        assert_eq!(rc, FB_ERR_SEND_FAILED);
+        let p = fb_sdk_last_error(h);
+        let msg = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
+        assert!(msg.contains("init"), "unexpected last_error: {msg}");
+
+        // NULL 句柄 → 空串
+        let p = fb_sdk_last_error(std::ptr::null_mut());
+        let empty = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
+        assert_eq!(empty, "");
+
+        fb_sdk_destroy(h);
+    }
 }

@@ -209,6 +209,8 @@ int32_t fb_sdk_req_query_account(fb_sdk_handle h, uint32_t account_id);
 int32_t fb_sdk_req_query_position(fb_sdk_handle h, uint32_t account_id, uint32_t security_id);
 int32_t fb_sdk_req_query_order(fb_sdk_handle h, uint64_t cl_ord_id);
 int32_t fb_sdk_req_query_trade(fb_sdk_handle h, uint64_t cl_ord_id, uint64_t exec_id);
+/* 返回该句柄最近一次失败操作的描述（空串=无错误）。指针指向线程局部缓冲，
+ * 有效期为同线程下一次调用本函数之前；需长期持有请自行拷贝。h 为 NULL 返回空串。 */
 const char *fb_sdk_last_error(fb_sdk_handle h);
 
 #ifdef __cplusplus
