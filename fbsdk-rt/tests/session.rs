@@ -260,3 +260,87 @@ fn report_gap_requests_resync_then_replays() {
     drop(api);
     server.join().unwrap();
 }
+
+#[test]
+fn reconnect_resumes_report_seq() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = std::thread::spawn(move || {
+        let lim = Limits::default();
+
+        // 第一跳：Logon 续传序号应为配置初值 0，发 seq=1 后断开
+        let (mut c1, _) = listener.accept().unwrap();
+        let raw = next_frame_raw(&mut c1, fcp_proto::session::logon::MSG_TYPE).expect("logon#1");
+        let f = frame::Frame::decode(&raw, &lim).unwrap();
+        match decode(&f, &lim).unwrap() {
+            Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 0),
+            other => panic!("expect logon, got {other:?}"),
+        }
+        let confirm1 = OrderConfirm {
+            seq_num: 1,
+            cl_ord_id: ClOrdID::new(1),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        encode_fastpath_frame(&confirm1, &mut out, false);
+        c1.write_all(&out).unwrap();
+        drop(c1); // 断开第一跳 → 触发客户端自动重连
+
+        // 第二跳：Logon 应携带已连续应用的回报序号 1，随后补发 seq=2
+        let (mut c2, _) = listener.accept().unwrap();
+        let raw = next_frame_raw(&mut c2, fcp_proto::session::logon::MSG_TYPE).expect("logon#2");
+        let f = frame::Frame::decode(&raw, &lim).unwrap();
+        match decode(&f, &lim).unwrap() {
+            Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 1),
+            other => panic!("expect logon, got {other:?}"),
+        }
+        let confirm2 = OrderConfirm {
+            seq_num: 2,
+            cl_ord_id: ClOrdID::new(2),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        encode_fastpath_frame(&confirm2, &mut out, false);
+        c2.write_all(&out).unwrap();
+
+        let mut tmp = [0u8; 64];
+        let _ = c2.read(&mut tmp); // 等客户端退出
+    });
+
+    let spi = SpySpi::default();
+    let mut api = FbTraderApi::create();
+    api.register_spi(spi.clone());
+    api.init(&addr, test_config()).unwrap();
+
+    assert!(wait_for(|| spi.has("confirm:1")), "first session confirm:1");
+    assert!(
+        wait_for(|| spi
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("disconnected:"))),
+        "disconnect should be reported"
+    );
+    assert!(
+        wait_for(|| spi
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.as_str() == "connected")
+            .count()
+            >= 2),
+        "should reconnect, events={:?}",
+        spi.events.lock().unwrap()
+    );
+    assert!(
+        wait_for(|| spi.has("confirm:2")),
+        "resumed session should deliver confirm:2, events={:?}",
+        spi.events.lock().unwrap()
+    );
+
+    drop(api);
+    server.join().unwrap();
+}

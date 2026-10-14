@@ -129,7 +129,8 @@ public:
         return fb_sdk_init(handle_, addr, &c, &c_spi_);
     }
 
-    /// 阻塞等待（CTP 同款）。
+    /// 停止 SDK 并等待内部线程退出（主动关停；断线自动重连下不会因断线
+    /// 自然返回）。不可在回调线程上调用。
     void Join() { fb_sdk_join(handle_); }
 
     /// 报单。

@@ -217,7 +217,7 @@ void fb_sdk_destroy(fb_sdk_handle h);
 /* cfg 拷贝保存，调用返回后即可释放 */
 int32_t fb_sdk_init(fb_sdk_handle h, const char *addr,
                     const fb_sdk_config_t *cfg, const fb_sdk_spi_t *spi);
-/* 阻塞等待会话结束（被动等待断线，不主动关停；主动停止用 fb_sdk_destroy）。
+/* 停止 SDK 并等待内部线程退出（主动关停；断线自动重连下不会因断线自然返回）。
  * 不可在回调线程上调用。 */
 void fb_sdk_join(fb_sdk_handle h);
 int32_t fb_sdk_req_order_insert(fb_sdk_handle h, const fb_new_order_t *order);

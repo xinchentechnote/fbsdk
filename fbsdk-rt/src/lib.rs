@@ -4,9 +4,11 @@
 //!
 //! * **Api/Spi 分离**：`FbTraderApi`（线程安全请求接口）+ `TraderSpi`（用户回调 trait）
 //! * **IO/回调线程隔离**：IO 线程只做网络读写，回调线程只做 Spi 分发
-//! * 生命周期：`create → register_spi → init(addr, config) →（交易）→ join`
+//! * 生命周期：`create → register_spi → init(addr, config) →（交易）→ join（主动停止）`
+//! * **断线自动重连**：指数退避（1s→30s 封顶），重连携带续传序号；
+//!   断线期间积压的请求作废，重连后由调用方重发
 //!
-//! 实现形态：同步阻塞 IO + mpsc 双通道（请求→IO / 事件→回调），保持最简正确结构。
+//! 实现形态：同步阻塞 IO + mpsc 双通道（请求→IO 写线程 / 事件→回调线程），保持最简正确结构。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -114,6 +116,9 @@ impl FbTraderApi {
 
     /// 启动（连接 → 登录 → 交易循环）。**立即返回**，不阻塞；
     /// 连接结果经 `on_front_connected` / `on_disconnected` 回调通知。
+    ///
+    /// 断线后自动重连（指数退避），重连 Logon 携带已连续应用的回报序号续传；
+    /// 断线期间积压的请求会在重连时丢弃（可能未被柜台收到，须由调用方重发）。
     pub fn init(&mut self, addr: &str, config: SdkConfig) -> Result<(), String> {
         if self.is_initialized() {
             return Err("已初始化，禁止重复 init".into());
@@ -127,39 +132,55 @@ impl FbTraderApi {
         let (evt_tx, evt_rx) = std::sync::mpsc::channel::<Evt>();
         let shutdown = Arc::clone(&self.shutdown);
 
-        let writer_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
+        // 心跳间隔：Logon 协商 heart_bt_int，未协商（0）取默认；发送侧取 2 倍宽限
+        let hb_secs = if config.heart_bt_int == 0 {
+            SDK_HEARTBEAT_SECS
+        } else {
+            (config.heart_bt_int as u64) * 2
+        };
+        // 当前连接（None = 断线/重连中）：读线程放入，写线程取用
+        let conn: Conn = Arc::new(Mutex::new(None));
+
+        let writer = std::thread::Builder::new()
+            .name("fbsdk-io-writer".to_string())
+            .spawn({
+                let conn = Arc::clone(&conn);
+                let shutdown = Arc::clone(&shutdown);
+                move || writer_loop(req_rx, conn, shutdown, hb_secs)
+            })
+            .map_err(|e| e.to_string())?;
         let io = std::thread::Builder::new()
             .name("fbsdk-io".to_string())
             .spawn({
-                let writer_slot = Arc::clone(&writer_slot);
-                move || io_loop(&addr, config, req_rx, evt_tx, &shutdown, &writer_slot)
+                let conn = Arc::clone(&conn);
+                let shutdown = Arc::clone(&shutdown);
+                move || io_loop(addr, config, hb_secs, conn, evt_tx, &shutdown)
             })
-            .map_err(|e| e.to_string())?;
-        let writer = writer_slot.lock().unwrap().take();
-
-        let cb = std::thread::Builder::new()
-            .name("fbsdk-cb".to_string())
-            .spawn(move || cb_loop(spi, evt_rx))
             .map_err(|e| e.to_string())?;
 
         self.io = Some(io);
-        self.writer = writer;
-        self.cb = Some(cb);
+        self.writer = Some(writer);
+        self.cb = Some(
+            std::thread::Builder::new()
+                .name("fbsdk-cb".to_string())
+                .spawn(move || cb_loop(spi, evt_rx))
+                .map_err(|e| e.to_string())?,
+        );
         self.req_tx = Some(req_tx);
         Ok(())
     }
 
-    /// 阻塞等待会话结束（CTP Join 同款：**被动**等待断线/对端关闭，不主动停止
-    /// SDK）。主动停止请直接 drop 实例（Drop 内部触发关停）。
+    /// 停止 SDK 并等待内部线程退出（主动关停）。
     ///
-    /// 不可在 SPI 回调线程上调用——会 join 回调线程自身而死锁。
+    /// 自动重连开启后会话不会因断线自然结束，故本方法即「结束交易循环」的
+    /// 手段（CTP Join 同名不同义：此处为主动停止）。不可在 SPI 回调线程上
+    /// 调用——会 join 回调线程自身而死锁。
     pub fn join(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.req_tx = None;
         if let Some(t) = self.io.take() {
             let _ = t.join();
         }
-        // io 已退出：关闭请求通道令写线程退出
-        self.req_tx = None;
         if let Some(t) = self.writer.take() {
             let _ = t.join();
         }
@@ -252,9 +273,11 @@ struct SeqTracker {
 const MAX_HOLDBACK: usize = 4096;
 
 impl SeqTracker {
-    fn new() -> Self {
+    /// `last_applied` 初值：冷启动取配置的 last_report_seq（断线恢复），
+    /// 跨重连保持为已连续应用的回报序号。
+    fn new(last_applied: u64) -> Self {
         SeqTracker {
-            last_applied: 0,
+            last_applied,
             holdback: std::collections::BTreeMap::new(),
             overflowed: false,
         }
@@ -291,210 +314,247 @@ impl SeqTracker {
     }
 }
 
-/// 连接 + 读循环；返回出向写线程句柄（连接失败时为 None）。
+/// 当前连接槽（None = 断线/重连中）：读线程放入新连接，写线程取用。
+type Conn = Arc<Mutex<Option<TcpStream>>>;
+
+/// 重连退避：初值 1s 指数递增，30s 封顶；连接稳定超过 [`RECONNECT_STABLE_SECS`]
+/// 后重置回初值。
+const RECONNECT_BACKOFF_INIT_SECS: u64 = 1;
+const RECONNECT_BACKOFF_MAX_SECS: u64 = 30;
+const RECONNECT_STABLE_SECS: u64 = 30;
+
+/// 连接管理线程：连接 → 登录 → 读循环；断开后按指数退避自动重连。
 ///
-/// 读/写分线程：请求经 mpsc 由写线程直接落 socket，不等读超时轮询窗口。
+/// 回报续传（协议 §9.7）：SeqTracker 跨重连保持，重连 Logon 携带
+/// last_report_seq = 已连续应用的回报序号，柜台从其后补发。
 fn io_loop(
-    addr: &str,
+    addr: String,
     cfg: SdkConfig,
-    req_rx: std::sync::mpsc::Receiver<Req>,
+    hb_secs: u64,
+    conn: Conn,
     evt_tx: std::sync::mpsc::Sender<Evt>,
     shutdown: &Arc<AtomicBool>,
-    writer_slot: &Mutex<Option<std::thread::JoinHandle<()>>>,
 ) {
-    // 心跳间隔（秒）：Logon 协商 heart_bt_int，未协商（0）取默认；发送侧取 2 倍宽限
-    let hb_secs = if cfg.heart_bt_int == 0 {
-        SDK_HEARTBEAT_SECS
-    } else {
-        (cfg.heart_bt_int as u64) * 2
-    };
-    let mut stream = match TcpStream::connect(addr) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = evt_tx.send(Evt::Disconnected(format!("connect: {e}")));
-            return;
-        }
-    };
-    stream.set_nodelay(true).ok();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .ok();
-    let _ = evt_tx.send(Evt::Connected);
-
     let lim = Limits::default();
-    let mut rbuf = Vec::with_capacity(4096);
-    let mut seq_tracker = SeqTracker::new();
-
-    // 发送 Logon（登录帧先于写线程启动落盘，保证线上首帧为 Logon）
-    let logon = Logon {
-        client_id: cfg.client_id.as_str(),
-        token: if cfg.token.is_empty() {
-            None
-        } else {
-            Some(cfg.token.as_bytes())
-        },
-        heart_bt_int: if cfg.heart_bt_int == 0 {
-            None
-        } else {
-            Some(cfg.heart_bt_int)
-        },
-        client_version: None,
-        last_report_seq: cfg.last_report_seq,
-    };
-    let mut out = Vec::new();
-    fcp_proto::encode_tlv_frame(0x0046, &logon, &mut out, false);
-    if stream.write_all(&out).is_err() {
-        let _ = evt_tx.send(Evt::Disconnected("logon write".into()));
-        return;
-    }
-
-    // 出向写线程：请求一到即写
-    let wstream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = evt_tx.send(Evt::Disconnected(format!("try_clone: {e}")));
-            return;
-        }
-    };
-    let w_evt = evt_tx.clone();
-    let w_shutdown = Arc::clone(shutdown);
-    let writer = std::thread::Builder::new()
-        .name("fbsdk-io-writer".to_string())
-        .spawn(move || writer_loop(req_rx, wstream, w_evt, w_shutdown, hb_secs))
-        .ok();
-    *writer_slot.lock().unwrap() = writer;
-
-    // 接收侧活性：最近一次收到对端字节的时刻；超过宽限未收到任何字节视为会话死亡
-    // （半开连接对端宕机/网络静默断开时，读本线程不会自然报错）
-    let liveness = Duration::from_secs((hb_secs * 3).max(5));
-    let mut last_recv = std::time::Instant::now();
-    // 已发出 ReportSync 的缺口（from_seq, 发出时刻）：超时未补齐则重发
-    let mut gap_sync: Option<(u64, std::time::Instant)> = None;
+    let mut tracker = SeqTracker::new(cfg.last_report_seq);
+    let mut backoff = Duration::from_secs(RECONNECT_BACKOFF_INIT_SECS);
 
     while !shutdown.load(Ordering::Relaxed) {
-        // 读
-        let mut tmp = [0u8; 4096];
-        match stream.read(&mut tmp) {
-            Ok(0) => {
-                let _ = evt_tx.send(Evt::Disconnected("eof".into()));
-                return;
+        let cycle_start = std::time::Instant::now();
+        let mut stream = match TcpStream::connect(&addr) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = evt_tx.send(Evt::Disconnected(format!("connect: {e}")));
+                sleep_shutdown_aware(shutdown, backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS));
+                continue;
             }
-            Ok(n) => {
-                last_recv = std::time::Instant::now();
-                rbuf.extend_from_slice(&tmp[..n]);
-                while let Ok(Some(total)) = frame::frame_len(&rbuf) {
-                    if rbuf.len() < total {
+        };
+        stream.set_nodelay(true).ok();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .ok();
+        let wstream = match stream.try_clone() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = evt_tx.send(Evt::Disconnected(format!("try_clone: {e}")));
+                sleep_shutdown_aware(shutdown, backoff);
+                continue;
+            }
+        };
+
+        // 登录帧先落盘，之后才把连接交给写线程（保证线上首帧为 Logon）；
+        // 续传序号 = 已连续应用的回报序号（冷启动即配置的 last_report_seq）
+        let logon = Logon {
+            client_id: cfg.client_id.as_str(),
+            token: if cfg.token.is_empty() {
+                None
+            } else {
+                Some(cfg.token.as_bytes())
+            },
+            heart_bt_int: if cfg.heart_bt_int == 0 {
+                None
+            } else {
+                Some(cfg.heart_bt_int)
+            },
+            client_version: None,
+            last_report_seq: tracker.last_applied,
+        };
+        let mut out = Vec::new();
+        fcp_proto::encode_tlv_frame(0x0046, &logon, &mut out, false);
+        if stream.write_all(&out).is_err() {
+            let _ = evt_tx.send(Evt::Disconnected("logon write".into()));
+            sleep_shutdown_aware(shutdown, backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS));
+            continue;
+        }
+        *conn.lock().unwrap() = Some(wstream);
+        let _ = evt_tx.send(Evt::Connected);
+
+        // 重连后缺口仍在 → 主动请求续传
+        if tracker.has_gap() {
+            send_report_sync(tracker.next_needed(), &mut stream);
+        }
+
+        // ---------------- 读循环（单条连接） ----------------
+        // 接收侧活性：超过宽限未收到任何字节视为会话死亡（半开连接不会自然报错）
+        let liveness = Duration::from_secs((hb_secs * 3).max(5));
+        let mut last_recv = std::time::Instant::now();
+        // 已发出 ReportSync 的缺口（from_seq, 发出时刻）：超时未补齐则重发
+        let mut gap_sync: Option<(u64, std::time::Instant)> = None;
+        let mut rbuf = Vec::with_capacity(4096);
+        let mut reason = String::new();
+
+        while !shutdown.load(Ordering::Relaxed) {
+            // 读
+            let mut tmp = [0u8; 4096];
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    reason = "eof".into();
+                    break;
+                }
+                Ok(n) => {
+                    last_recv = std::time::Instant::now();
+                    rbuf.extend_from_slice(&tmp[..n]);
+                    while let Ok(Some(total)) = frame::frame_len(&rbuf) {
+                        if rbuf.len() < total {
+                            break;
+                        }
+                        let raw: Vec<u8> = rbuf.drain(..total).collect();
+                        if let Ok(f) = Frame::decode(&raw, &lim) {
+                            match decode(&f, &lim) {
+                                Ok(Incoming::Business(b)) => {
+                                    dispatch_biz(
+                                        b,
+                                        &evt_tx,
+                                        &mut tracker,
+                                        &mut stream,
+                                        &mut gap_sync,
+                                    );
+                                    if tracker.overflowed {
+                                        reason = "report seq gap overflow".into();
+                                        break;
+                                    }
+                                }
+                                Ok(Incoming::Session(SessionMsg::QueryAccountRsp(r))) => {
+                                    let _ =
+                                        evt_tx.send(Evt::QueryAccountRsp(QueryAccountRspOwned {
+                                            session_status: r.session_status,
+                                            account_id: r.account_id,
+                                            market: r.market,
+                                            available: r.available,
+                                            frozen: r.frozen,
+                                            total_equity: r.total_equity,
+                                            currency: r.currency.map(|s| s.to_string()),
+                                            is_last: r.is_last,
+                                        }));
+                                }
+                                Ok(Incoming::Session(SessionMsg::QueryPositionRsp(r))) => {
+                                    let _ =
+                                        evt_tx.send(Evt::QueryPositionRsp(QueryPositionRspOwned {
+                                            session_status: r.session_status,
+                                            account_id: r.account_id,
+                                            security_id: r.security_id,
+                                            market: r.market,
+                                            total_qty: r.total_qty,
+                                            leaves_qty: r.leaves_qty,
+                                            frozen_qty: r.frozen_qty,
+                                            cost_price: r.cost_price,
+                                            market_px: r.market_px,
+                                            pnl: r.pnl,
+                                            is_last: r.is_last,
+                                        }));
+                                }
+                                Ok(Incoming::Session(SessionMsg::QueryOrderRsp(r))) => {
+                                    let _ = evt_tx.send(Evt::QueryOrderRsp(QueryOrderRspOwned {
+                                        session_status: r.session_status,
+                                        cl_ord_id: r.cl_ord_id,
+                                        security_id: r.security_id,
+                                        market: r.market,
+                                        side: r.side.raw(),
+                                        ord_status: r.ord_status.raw(),
+                                        price: r.price,
+                                        order_qty: r.order_qty,
+                                        cum_qty: r.cum_qty,
+                                        leaves_qty: r.leaves_qty,
+                                        transact_time: r.transact_time.as_nanos(),
+                                        is_last: r.is_last,
+                                    }));
+                                }
+                                Ok(Incoming::Session(SessionMsg::QueryTradeRsp(r))) => {
+                                    let _ = evt_tx.send(Evt::QueryTradeRsp(QueryTradeRspOwned {
+                                        session_status: r.session_status,
+                                        cl_ord_id: r.cl_ord_id,
+                                        exec_id: r.exec_id,
+                                        security_id: r.security_id,
+                                        market: r.market,
+                                        side: r.side.raw(),
+                                        last_px: r.last_px,
+                                        last_qty: r.last_qty,
+                                        transact_time: r.transact_time.as_nanos(),
+                                        is_last: r.is_last,
+                                    }));
+                                }
+                                Ok(Incoming::Session(_)) => {} // 心跳等
+                                Err(e) => eprintln!("fbsdk-io decode: {e}"),
+                            }
+                        }
+                    }
+                    if !reason.is_empty() {
                         break;
                     }
-                    let raw: Vec<u8> = rbuf.drain(..total).collect();
-                    if let Ok(f) = Frame::decode(&raw, &lim) {
-                        match decode(&f, &lim) {
-                            Ok(Incoming::Business(b)) => {
-                                dispatch_biz(
-                                    b,
-                                    &evt_tx,
-                                    &mut seq_tracker,
-                                    &mut stream,
-                                    &mut gap_sync,
-                                );
-                                if seq_tracker.overflowed {
-                                    let _ = evt_tx
-                                        .send(Evt::Disconnected("report seq gap overflow".into()));
-                                    return;
-                                }
-                            }
-                            Ok(Incoming::Session(SessionMsg::QueryAccountRsp(r))) => {
-                                let _ = evt_tx.send(Evt::QueryAccountRsp(QueryAccountRspOwned {
-                                    session_status: r.session_status,
-                                    account_id: r.account_id,
-                                    market: r.market,
-                                    available: r.available,
-                                    frozen: r.frozen,
-                                    total_equity: r.total_equity,
-                                    currency: r.currency.map(|s| s.to_string()),
-                                    is_last: r.is_last,
-                                }));
-                            }
-                            Ok(Incoming::Session(SessionMsg::QueryPositionRsp(r))) => {
-                                let _ = evt_tx.send(Evt::QueryPositionRsp(QueryPositionRspOwned {
-                                    session_status: r.session_status,
-                                    account_id: r.account_id,
-                                    security_id: r.security_id,
-                                    market: r.market,
-                                    total_qty: r.total_qty,
-                                    leaves_qty: r.leaves_qty,
-                                    frozen_qty: r.frozen_qty,
-                                    cost_price: r.cost_price,
-                                    market_px: r.market_px,
-                                    pnl: r.pnl,
-                                    is_last: r.is_last,
-                                }));
-                            }
-                            Ok(Incoming::Session(SessionMsg::QueryOrderRsp(r))) => {
-                                let _ = evt_tx.send(Evt::QueryOrderRsp(QueryOrderRspOwned {
-                                    session_status: r.session_status,
-                                    cl_ord_id: r.cl_ord_id,
-                                    security_id: r.security_id,
-                                    market: r.market,
-                                    side: r.side.raw(),
-                                    ord_status: r.ord_status.raw(),
-                                    price: r.price,
-                                    order_qty: r.order_qty,
-                                    cum_qty: r.cum_qty,
-                                    leaves_qty: r.leaves_qty,
-                                    transact_time: r.transact_time.as_nanos(),
-                                    is_last: r.is_last,
-                                }));
-                            }
-                            Ok(Incoming::Session(SessionMsg::QueryTradeRsp(r))) => {
-                                let _ = evt_tx.send(Evt::QueryTradeRsp(QueryTradeRspOwned {
-                                    session_status: r.session_status,
-                                    cl_ord_id: r.cl_ord_id,
-                                    exec_id: r.exec_id,
-                                    security_id: r.security_id,
-                                    market: r.market,
-                                    side: r.side.raw(),
-                                    last_px: r.last_px,
-                                    last_qty: r.last_qty,
-                                    transact_time: r.transact_time.as_nanos(),
-                                    is_last: r.is_last,
-                                }));
-                            }
-                            Ok(Incoming::Session(_)) => {} // 心跳等
-                            Err(e) => eprintln!("fbsdk-io decode: {e}"),
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // 活性检测：宽限期内未收到任何字节 → 断开重连
+                    if last_recv.elapsed() >= liveness {
+                        reason = format!("liveness timeout: no data for {}s", liveness.as_secs());
+                        break;
+                    }
+                    // 缺口补发重试：ReportSync 发出超过 1s 仍未补齐 → 按当前
+                    // 缺口起点重发（部分补齐后 last_applied 已推进）
+                    if let Some((_, since)) = gap_sync {
+                        if since.elapsed() >= Duration::from_secs(1) {
+                            let from = tracker.next_needed();
+                            send_report_sync(from, &mut stream);
+                            gap_sync = Some((from, std::time::Instant::now()));
                         }
                     }
                 }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                // 活性检测：宽限期内未收到任何字节 → 断开（交由上层重连）
-                if last_recv.elapsed() >= liveness {
-                    let _ = evt_tx.send(Evt::Disconnected(format!(
-                        "liveness timeout: no data for {}s",
-                        liveness.as_secs()
-                    )));
-                    return;
+                Err(e) => {
+                    reason = format!("read: {e}");
+                    break;
                 }
-                // 缺口补发重试：ReportSync 发出超过 1s 仍未补齐 → 按当前
-                // 缺口起点重发（部分补齐后 last_applied 已推进）
-                if let Some((_, since)) = gap_sync {
-                    if since.elapsed() >= Duration::from_secs(1) {
-                        let from = seq_tracker.next_needed();
-                        send_report_sync(from, &mut stream);
-                        gap_sync = Some((from, std::time::Instant::now()));
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = evt_tx.send(Evt::Disconnected(format!("read: {e}")));
-                return;
             }
         }
+
+        *conn.lock().unwrap() = None;
+        if shutdown.load(Ordering::Relaxed) {
+            return; // 主动关停：不发断开事件
+        }
+        let _ = evt_tx.send(Evt::Disconnected(reason));
+        if cycle_start.elapsed() >= Duration::from_secs(RECONNECT_STABLE_SECS) {
+            backoff = Duration::from_secs(RECONNECT_BACKOFF_INIT_SECS);
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS));
+        }
+        sleep_shutdown_aware(shutdown, backoff);
+    }
+}
+
+/// shutdown 感知的退避等待：shutdown 置位即提前返回。
+fn sleep_shutdown_aware(shutdown: &AtomicBool, d: Duration) {
+    let deadline = std::time::Instant::now() + d;
+    while !shutdown.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
     }
 }
 
@@ -502,72 +562,115 @@ fn io_loop(
 /// 协商值取 2 倍作发送宽限。
 const SDK_HEARTBEAT_SECS: u64 = 2;
 
-/// 出向写线程：阻塞等请求，立即编码落 socket（超时仅用于周期检查 shutdown
-/// 与发送心跳——FCP §9.5，空闲期定时 Heartbeat 维持会话活性）。
+/// 出向写线程（整生命周期一个）：从请求通道取请求，经共享连接槽落 socket；
+/// 空闲期定时 Heartbeat 维持会话活性（FCP §9.5）。
+///
+/// 断线期间积压的请求已过期——可能未被柜台收到，重发有重复下单风险，
+/// 重连后清空，由调用方重发。
 fn writer_loop(
     req_rx: std::sync::mpsc::Receiver<Req>,
-    mut stream: TcpStream,
-    evt_tx: std::sync::mpsc::Sender<Evt>,
+    conn: Conn,
     shutdown: Arc<AtomicBool>,
     hb_secs: u64,
 ) {
     let mut last_heartbeat = std::time::Instant::now();
+    let mut stale = false; // 断线过：通道内请求过期，恢复连接后先清空
     while !shutdown.load(Ordering::Relaxed) {
         match req_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(req) => {
+                if conn.lock().unwrap().is_none() {
+                    stale = true;
+                }
+                if stale {
+                    drain_reqs(&req_rx);
+                    stale = conn.lock().unwrap().is_none();
+                    continue;
+                }
                 let mut out = Vec::new();
-                match req {
-                    Req::Order(m) => encode_fastpath_frame(&m, &mut out, false),
-                    Req::Cancel(m) => encode_fastpath_frame(&m, &mut out, false),
-                    Req::QueryAccount(account) => {
-                        let q = QueryAccount {
-                            account_id: account,
-                        };
-                        fcp_proto::encode_tlv_frame(0x0050, &q, &mut out, false);
-                    }
-                    Req::QueryPosition(account, security) => {
-                        let q = QueryPosition {
-                            account_id: account,
-                            security_id: security,
-                        };
-                        fcp_proto::encode_tlv_frame(0x0052, &q, &mut out, false);
-                    }
-                    Req::QueryOrder(cl) => {
-                        let q = QueryOrder { cl_ord_id: cl };
-                        fcp_proto::encode_tlv_frame(0x0054, &q, &mut out, false);
-                    }
-                    Req::QueryTrade(cl, exec) => {
-                        let q = QueryTrade {
-                            cl_ord_id: cl,
-                            exec_id: exec,
-                        };
-                        fcp_proto::encode_tlv_frame(0x0056, &q, &mut out, false);
-                    }
+                encode_req(&req, &mut out);
+                if conn_write(&conn, &out) {
+                    last_heartbeat = std::time::Instant::now();
+                } else {
+                    stale = true;
                 }
-                if stream.write_all(&out).is_err() {
-                    let _ = evt_tx.send(Evt::Disconnected("write".into()));
-                    return;
-                }
-                last_heartbeat = std::time::Instant::now();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if conn.lock().unwrap().is_none() {
+                    stale = true;
+                    continue;
+                }
                 // 空闲期心跳（发单频繁时由 Ok 分支刷新计时，不额外发送）
                 if last_heartbeat.elapsed() >= Duration::from_secs(hb_secs) {
-                    let hb = Heartbeat {
-                        last_recv_seq_num: 0,
-                    };
                     let mut out = Vec::new();
-                    fcp_proto::encode_tlv_frame(0x0049, &hb, &mut out, false);
-                    if stream.write_all(&out).is_err() {
-                        let _ = evt_tx.send(Evt::Disconnected("heartbeat write".into()));
-                        return;
+                    fcp_proto::encode_tlv_frame(
+                        0x0049,
+                        &Heartbeat {
+                            last_recv_seq_num: 0,
+                        },
+                        &mut out,
+                        false,
+                    );
+                    if conn_write(&conn, &out) {
+                        last_heartbeat = std::time::Instant::now();
                     }
-                    last_heartbeat = std::time::Instant::now();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// 请求编码（纯函数，写线程专用）。
+fn encode_req(req: &Req, out: &mut Vec<u8>) {
+    match req {
+        Req::Order(m) => encode_fastpath_frame(m, out, false),
+        Req::Cancel(m) => encode_fastpath_frame(m, out, false),
+        Req::QueryAccount(account) => {
+            let q = QueryAccount {
+                account_id: *account,
+            };
+            fcp_proto::encode_tlv_frame(0x0050, &q, out, false);
+        }
+        Req::QueryPosition(account, security) => {
+            let q = QueryPosition {
+                account_id: *account,
+                security_id: *security,
+            };
+            fcp_proto::encode_tlv_frame(0x0052, &q, out, false);
+        }
+        Req::QueryOrder(cl) => {
+            let q = QueryOrder { cl_ord_id: *cl };
+            fcp_proto::encode_tlv_frame(0x0054, &q, out, false);
+        }
+        Req::QueryTrade(cl, exec) => {
+            let q = QueryTrade {
+                cl_ord_id: *cl,
+                exec_id: *exec,
+            };
+            fcp_proto::encode_tlv_frame(0x0056, &q, out, false);
+        }
+    }
+}
+
+/// 经连接槽写一帧。连接不存在返回 false；写失败则摘除连接并返回 false——
+/// 该帧不重发（是否已落线未知）。读线程侧经读错误/活性检测收尾断开。
+fn conn_write(conn: &Conn, data: &[u8]) -> bool {
+    let mut guard = conn.lock().unwrap();
+    match guard.as_mut() {
+        None => false,
+        Some(s) => match s.write_all(data) {
+            Ok(()) => true,
+            Err(_) => {
+                *guard = None;
+                false
+            }
+        },
+    }
+}
+
+/// 清空请求通道（断线期间积压的过期请求）。
+fn drain_reqs(req_rx: &std::sync::mpsc::Receiver<Req>) {
+    while req_rx.try_recv().is_ok() {}
 }
 
 fn dispatch_biz(
@@ -633,7 +736,7 @@ mod tests {
 
     #[test]
     fn seq_tracker_in_order_and_duplicates() {
-        let mut t = SeqTracker::new();
+        let mut t = SeqTracker::new(0);
         let (out, sync) = t.feed(1, evt());
         assert_eq!(out.len(), 1);
         assert_eq!(sync, None);
@@ -647,7 +750,7 @@ mod tests {
 
     #[test]
     fn seq_tracker_gap_holds_then_replays_in_order() {
-        let mut t = SeqTracker::new();
+        let mut t = SeqTracker::new(0);
 
         // 跳过 1 直接收 3 → 缓存并请求从 1 补发
         let (out, sync) = t.feed(3, evt());
@@ -670,7 +773,7 @@ mod tests {
 
     #[test]
     fn seq_tracker_overflow_flags_when_gap_persists() {
-        let mut t = SeqTracker::new();
+        let mut t = SeqTracker::new(0);
         // 永不补 1，持续投喂 2..=MAX+2
         for i in 2..=(MAX_HOLDBACK as u64 + 2) {
             t.feed(i, evt());

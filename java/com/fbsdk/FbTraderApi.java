@@ -47,7 +47,10 @@ public final class FbTraderApi {
         return nativeInit(handle, addr, clientId, token, heartBtInt, lastReportSeq, spi);
     }
 
-    /** 阻塞等待。 */
+    /**
+     * 停止 SDK 并等待内部线程退出（主动关停；断线自动重连下不会因断线自然返回）。
+     * 不可在回调线程上调用。
+     */
     public void join() {
         nativeJoin(handle);
     }
