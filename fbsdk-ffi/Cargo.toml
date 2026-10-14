@@ -10,8 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 fbsdk-rt = { path = "../fbsdk-rt" }
-fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
-flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+fcp-proto.workspace = true
+flexbin.workspace = true
 jni = { version = "0.21", optional = true }
 
 [features]
