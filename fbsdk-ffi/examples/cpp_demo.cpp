@@ -53,7 +53,10 @@ int main(int argc, char** argv) {
     DemoSpi spi;
     api->RegisterSpi(&spi);
 
-    if (api->Init(addr) != FB_OK) {
+    fbsdk::FbConfig cfg;
+    cfg.client_id = "cpp-demo";
+    cfg.token = ""; // 柜台启用认证时填写
+    if (api->Init(addr, cfg) != FB_OK) {
         std::fprintf(stderr, "init 失败: %s\n", fb_sdk_last_error(nullptr));
         api->Release();
         return 1;

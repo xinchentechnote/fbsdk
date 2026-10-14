@@ -23,7 +23,9 @@ use std::ffi::CStr;
 use std::os::raw::c_int;
 
 /// ABI 版号（C ABI 独立 semver，与 crate 版本无关）。
-pub const FB_SDK_ABI_VERSION: u32 = 2;
+///
+/// 历史：1 = 初版；2 = 增加查询应答回调；3 = `fb_sdk_init` 增加 `fb_sdk_config_t`。
+pub const FB_SDK_ABI_VERSION: u32 = 3;
 
 /// 错误码。
 pub const FB_OK: c_int = 0;
@@ -40,6 +42,22 @@ pub const FB_ERR_PANIC: c_int = -99;
 
 /// SDK 实例句柄（不透明指针）。
 pub type fb_sdk_handle = *mut std::ffi::c_void;
+
+/// 连接/会话配置（与 C 侧 `fb_sdk_config_t` 布局一致；布局由 `tests/layout.rs` 锁定）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct fb_sdk_config_t {
+    /// SDK/策略实例标识（UTF-8 NUL 结尾；不可为空）
+    pub client_id: *const c_char,
+    /// 认证凭据（UTF-8 NUL 结尾；NULL/空串 = 匿名，不携带）
+    pub token: *const c_char,
+    /// 上次连续收到的最大回报序号（断线恢复）
+    pub last_report_seq: u64,
+    /// 建议心跳间隔（秒；0 = 使用柜台协商值）
+    pub heart_bt_int: u16,
+    /// 填充对齐
+    pub _pad: [u8; 6],
+}
 
 /// 回调表（C 函数指针；user_data 原样回传）。
 #[repr(C)]
@@ -184,15 +202,17 @@ pub extern "C" fn fb_sdk_destroy(h: fb_sdk_handle) {
     });
 }
 
-/// 初始化（连接 + 注册回调）。`addr` 为 "host:port" C 字符串；`spi` 为回调表（拷贝保存）。
+/// 初始化（连接 + 注册回调）。`addr` 为 "host:port" C 字符串；`cfg` 为会话配置
+/// （拷贝保存，返回后可释放）；`spi` 为回调表（拷贝保存）。
 #[no_mangle]
 pub extern "C" fn fb_sdk_init(
     h: fb_sdk_handle,
     addr: *const c_char,
+    cfg: *const fb_sdk_config_t,
     spi: *const fb_sdk_spi_t,
 ) -> c_int {
     catch_unwind(|| -> c_int {
-        if h.is_null() || addr.is_null() || spi.is_null() {
+        if h.is_null() || addr.is_null() || cfg.is_null() || spi.is_null() {
             return FB_ERR_NULL_HANDLE;
         }
         let inner = unsafe { &mut *(h as *mut SdkInner) };
@@ -203,15 +223,33 @@ pub extern "C" fn fb_sdk_init(
         if api.is_initialized() {
             return FB_ERR_ALREADY_INIT;
         }
-        let addr_str = match unsafe { CStr::from_ptr(addr) }.to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => return FB_ERR_NULL_HANDLE,
+        let cfg_ref = unsafe { &*cfg };
+        let read_str = |p: *const c_char| -> Option<String> {
+            if p.is_null() {
+                Some(String::new())
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_str().ok().map(String::from)
+            }
+        };
+        let (client_id, token, addr_str) = match (
+            read_str(cfg_ref.client_id),
+            read_str(cfg_ref.token),
+            unsafe { CStr::from_ptr(addr) }.to_str(),
+        ) {
+            (Some(c), Some(t), Ok(a)) => (c, t, a.to_string()),
+            _ => return FB_ERR_NULL_HANDLE,
+        };
+        let config = fbsdk_rt::SdkConfig {
+            client_id,
+            token,
+            heart_bt_int: cfg_ref.heart_bt_int,
+            last_report_seq: cfg_ref.last_report_seq,
         };
         let spi_table = unsafe { std::ptr::read(spi) };
         let bridge = SpiBridge { c: spi_table };
         inner.spi_c = Some(spi_table);
         api.register_spi(bridge);
-        let r = api.init(&addr_str);
+        let r = api.init(&addr_str, config);
         match r {
             Ok(()) => FB_OK,
             Err(e) => {
@@ -380,12 +418,26 @@ pub(crate) fn destroy_handle_internal(h: i64) {
 }
 
 #[allow(dead_code)] // jni feature 关闭时未使用
-pub(crate) fn init_internal(h: i64, addr: &str, spi: Box<dyn fbsdk_rt::TraderSpi>) -> c_int {
+pub(crate) fn init_internal(
+    h: i64,
+    addr: &str,
+    client_id: &str,
+    token: &str,
+    heart_bt_int: u16,
+    last_report_seq: u64,
+    spi: Box<dyn fbsdk_rt::TraderSpi>,
+) -> c_int {
     let hp = h as fb_sdk_handle;
     catch_unwind(std::panic::AssertUnwindSafe(|| -> c_int {
         if hp.is_null() || addr.is_empty() {
             return FB_ERR_NULL_HANDLE;
         }
+        let config = fbsdk_rt::SdkConfig {
+            client_id: client_id.to_string(),
+            token: token.to_string(),
+            heart_bt_int,
+            last_report_seq,
+        };
         let inner = unsafe { &mut *(hp as *mut SdkInner) };
         let r = {
             let api = match inner.api.as_mut() {
@@ -397,7 +449,7 @@ pub(crate) fn init_internal(h: i64, addr: &str, spi: Box<dyn fbsdk_rt::TraderSpi
             }
             inner.spi_c = None;
             api.register_spi(spi);
-            api.init(addr)
+            api.init(addr, config)
         };
         match r {
             Ok(()) => FB_OK,

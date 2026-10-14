@@ -15,7 +15,8 @@ extern "C" {
 #endif
 
 /* ---- ABI 版本 ---- */
-#define FB_SDK_ABI_VERSION 2
+/* 历史：1=初版 2=增加查询应答回调 3=fb_sdk_init 增加 fb_sdk_config_t */
+#define FB_SDK_ABI_VERSION 3
 
 /* ---- 错误码 ---- */
 #define FB_OK                   0
@@ -27,6 +28,18 @@ extern "C" {
 
 /* ---- 句柄 ---- */
 typedef void* fb_sdk_handle;
+
+/* ---- 会话配置 ---- */
+typedef struct fb_sdk_config {
+    const char *client_id;      /* 实例标识（UTF-8 NUL 结尾，不可为空） */
+    const char *token;          /* 认证凭据（NULL/空串 = 匿名，不携带） */
+    uint64_t    last_report_seq;/* 断线恢复：上次连续收到的最大回报序号 */
+    uint16_t    heart_bt_int;   /* 建议心跳秒数（0 = 使用柜台协商值） */
+    uint8_t     _pad[6];
+} fb_sdk_config_t;
+_Static_assert(sizeof(fb_sdk_config_t) == 32, "fb_sdk_config_t ABI");
+_Static_assert(offsetof(fb_sdk_config_t, last_report_seq) == 16, "fb_sdk_config_t ABI");
+_Static_assert(offsetof(fb_sdk_config_t, heart_bt_int) == 24, "fb_sdk_config_t ABI");
 
 /* ---- POD 消息结构（与 Rust #[repr(C)] 一致）---- */
 
@@ -201,7 +214,9 @@ _Static_assert(sizeof(fb_sdk_spi_t) == 80, "fb_sdk_spi_t ABI");
 uint32_t fb_sdk_abi_version(void);
 fb_sdk_handle fb_sdk_create(void);
 void fb_sdk_destroy(fb_sdk_handle h);
-int32_t fb_sdk_init(fb_sdk_handle h, const char *addr, const fb_sdk_spi_t *spi);
+/* cfg 拷贝保存，调用返回后即可释放 */
+int32_t fb_sdk_init(fb_sdk_handle h, const char *addr,
+                    const fb_sdk_config_t *cfg, const fb_sdk_spi_t *spi);
 /* 阻塞等待会话结束（被动等待断线，不主动关停；主动停止用 fb_sdk_destroy）。
  * 不可在回调线程上调用。 */
 void fb_sdk_join(fb_sdk_handle h);

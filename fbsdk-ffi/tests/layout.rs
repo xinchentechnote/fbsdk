@@ -77,6 +77,17 @@ fn pod_layout_lock() {
     // fb_sdk_spi_t（回调表）
     assert_eq!(std::mem::size_of::<fbsdk_ffi::fb_sdk_spi_t>(), 80); // ptr + 9×fn-ptr = 10×8
     assert_eq!(std::mem::align_of::<fbsdk_ffi::fb_sdk_spi_t>(), 8);
+
+    // fb_sdk_config_t（会话配置）
+    assert_eq!(std::mem::size_of::<fbsdk_ffi::fb_sdk_config_t>(), 32);
+    assert_eq!(
+        std::mem::offset_of!(fbsdk_ffi::fb_sdk_config_t, last_report_seq),
+        16
+    );
+    assert_eq!(
+        std::mem::offset_of!(fbsdk_ffi::fb_sdk_config_t, heart_bt_int),
+        24
+    );
 }
 
 /// 转换往返测试：FB-SDK → POD → FB-SDK 字段一致。

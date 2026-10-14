@@ -71,6 +71,14 @@ public:
 
 // ---- API ----
 
+/// 会话配置（Init 时拷贝入 SDK）。
+struct FbConfig {
+    const char* client_id = "";    // 实例标识（必填）
+    const char* token = "";        // 认证凭据（空 = 匿名，不携带）
+    uint64_t last_report_seq = 0;  // 断线恢复：上次连续收到的最大回报序号
+    uint16_t heart_bt_int = 0;     // 建议心跳秒数（0 = 柜台协商）
+};
+
 class FbTraderApi {
 public:
     /// 创建实例（CTP 同款静态 Create；用完 Release）。
@@ -97,8 +105,8 @@ public:
     /// 注册回调（Init 之前）。生命周期：调用方持有，Release 前必须有效。
     void RegisterSpi(TraderSpi* spi) { spi_ = spi; }
 
-    /// 启动（连接 → Logon → 交易循环）。
-    int Init(const char* addr) {
+    /// 启动（连接 → Logon → 交易循环）。立即返回，连接结果经回调通知。
+    int Init(const char* addr, const FbConfig& cfg = {}) {
         c_spi_.user_data = this;
         c_spi_.on_front_connected = &FbTraderApi::tramp_connected;
         c_spi_.on_disconnected = &FbTraderApi::tramp_disconnected;
@@ -109,7 +117,12 @@ public:
         c_spi_.on_query_position_rsp = &FbTraderApi::tramp_qry_position;
         c_spi_.on_query_order_rsp = &FbTraderApi::tramp_qry_order;
         c_spi_.on_query_trade_rsp = &FbTraderApi::tramp_qry_trade;
-        return fb_sdk_init(handle_, addr, &c_spi_);
+        fb_sdk_config_t c{};
+        c.client_id = cfg.client_id;
+        c.token = cfg.token;
+        c.last_report_seq = cfg.last_report_seq;
+        c.heart_bt_int = cfg.heart_bt_int;
+        return fb_sdk_init(handle_, addr, &c, &c_spi_);
     }
 
     /// 阻塞等待（CTP 同款）。

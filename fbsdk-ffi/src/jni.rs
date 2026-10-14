@@ -3,7 +3,7 @@
 //! Java 侧：`com.fbsdk.FbTraderApi` / `com.fbsdk.TraderSpi`（见 java/com/fbsdk/）。
 //!
 //! 设计要点：
-//! * `nativeInit` 捕获 JavaVM + 创建 SPI 全局引用 + 解析方法 ID（一次完成）
+//! * `nativeInit` 捕获 JavaVM + 创建 SPI 全局引用 + 校验回调方法签名（一次完成）
 //! * 回调线程经 `attach_current_thread` 附加 JVM 后调用接口方法（原始类型签名——
 //!   避免 POJO 字段映射的 JNI 样板；Java 侧可再包装为对象）
 //! * `nativeDestroy` 释放全局引用；VM 关闭前 DestroyJavaVM 由 JVM 生命周期管理
@@ -273,6 +273,10 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
     _cls: JClass<'local>,
     handle: i64,
     addr: JString<'local>,
+    client_id: JString<'local>,
+    token: JString<'local>,
+    heart_bt_int: i32,
+    last_report_seq: i64,
     spi: JObject<'local>,
 ) -> i32 {
     let vm = match env.get_java_vm() {
@@ -280,15 +284,30 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
         Err(_) => return super::FB_ERR_SEND_FAILED,
     };
     let _ = VM.set(vm);
-    let addr: String = match env.get_string(&addr) {
-        Ok(s) => s.to_string_lossy().into_owned(),
-        Err(_) => return super::FB_ERR_NULL_HANDLE,
+    let get_str = |env: &mut JNIEnv<'local>, s: &JString<'local>| -> Option<String> {
+        env.get_string(s)
+            .ok()
+            .map(|v| v.to_string_lossy().into_owned())
     };
+    let addr = match get_str(env, &addr) {
+        Some(s) => s,
+        None => return super::FB_ERR_NULL_HANDLE,
+    };
+    let client_id = get_str(env, &client_id).unwrap_or_default();
+    let token = get_str(env, &token).unwrap_or_default();
     let bridge = match JniSpi::new(env, &spi) {
         Ok(b) => b,
         Err(_) => return super::FB_ERR_SEND_FAILED,
     };
-    super::init_internal(handle, &addr, Box::new(bridge))
+    super::init_internal(
+        handle,
+        &addr,
+        &client_id,
+        &token,
+        heart_bt_int.max(0) as u16,
+        last_report_seq as u64,
+        Box::new(bridge),
+    )
 }
 
 #[no_mangle]

@@ -4,7 +4,7 @@
 //!
 //! * **Api/Spi 分离**：`FbTraderApi`（线程安全请求接口）+ `TraderSpi`（用户回调 trait）
 //! * **IO/回调线程隔离**：IO 线程只做网络读写，回调线程只做 Spi 分发
-//! * 生命周期：`create → register_spi → init(addr) →（交易）→ join`
+//! * 生命周期：`create → register_spi → init(addr, config) →（交易）→ join`
 //!
 //! 实现形态：同步阻塞 IO + mpsc 双通道（请求→IO / 事件→回调），保持最简正确结构。
 
@@ -43,11 +43,11 @@ use std::time::Duration;
 /// SDK 配置。
 #[derive(Clone, Debug, Default)]
 pub struct SdkConfig {
-    /// SDK/策略实例标识
+    /// SDK/策略实例标识（不可为空）
     pub client_id: String,
-    /// 认证凭据
+    /// 认证凭据（空串 = 不携带，匿名登录）
     pub token: String,
-    /// 建议心跳间隔（秒；0 = 使用柜台值）
+    /// 建议心跳间隔（秒；0 = 使用柜台协商值）
     pub heart_bt_int: u16,
     /// 上次连续收到的最大回报序号（断线恢复）
     pub last_report_seq: u64,
@@ -114,9 +114,12 @@ impl FbTraderApi {
 
     /// 启动（连接 → 登录 → 交易循环）。**立即返回**，不阻塞；
     /// 连接结果经 `on_front_connected` / `on_disconnected` 回调通知。
-    pub fn init(&mut self, addr: &str) -> Result<(), String> {
+    pub fn init(&mut self, addr: &str, config: SdkConfig) -> Result<(), String> {
         if self.is_initialized() {
             return Err("已初始化，禁止重复 init".into());
+        }
+        if config.client_id.is_empty() {
+            return Err("client_id 不能为空".into());
         }
         let addr = addr.to_string();
         let spi = self.spi.take().ok_or("必须先 register_spi")?;
@@ -130,7 +133,7 @@ impl FbTraderApi {
             .name("fbsdk-io".to_string())
             .spawn({
                 let writer_slot = Arc::clone(&writer_slot);
-                move || io_loop(&addr, req_rx, evt_tx, &shutdown, &writer_slot)
+                move || io_loop(&addr, config, req_rx, evt_tx, &shutdown, &writer_slot)
             })
             .map_err(|e| e.to_string())?;
         let writer = writer_slot.lock().unwrap().take();
@@ -275,11 +278,18 @@ impl SeqTracker {
 /// 读/写分线程：请求经 mpsc 由写线程直接落 socket，不等读超时轮询窗口。
 fn io_loop(
     addr: &str,
+    cfg: SdkConfig,
     req_rx: std::sync::mpsc::Receiver<Req>,
     evt_tx: std::sync::mpsc::Sender<Evt>,
     shutdown: &Arc<AtomicBool>,
     writer_slot: &Mutex<Option<std::thread::JoinHandle<()>>>,
 ) {
+    // 心跳间隔（秒）：Logon 协商 heart_bt_int，未协商（0）取默认；发送侧取 2 倍宽限
+    let hb_secs = if cfg.heart_bt_int == 0 {
+        SDK_HEARTBEAT_SECS
+    } else {
+        (cfg.heart_bt_int as u64) * 2
+    };
     let mut stream = match TcpStream::connect(addr) {
         Ok(s) => s,
         Err(e) => {
@@ -299,11 +309,19 @@ fn io_loop(
 
     // 发送 Logon（登录帧先于写线程启动落盘，保证线上首帧为 Logon）
     let logon = Logon {
-        client_id: "sdk",
-        token: None,
-        heart_bt_int: Some(1),
+        client_id: cfg.client_id.as_str(),
+        token: if cfg.token.is_empty() {
+            None
+        } else {
+            Some(cfg.token.as_bytes())
+        },
+        heart_bt_int: if cfg.heart_bt_int == 0 {
+            None
+        } else {
+            Some(cfg.heart_bt_int)
+        },
         client_version: None,
-        last_report_seq: 0,
+        last_report_seq: cfg.last_report_seq,
     };
     let mut out = Vec::new();
     fcp_proto::encode_tlv_frame(0x0046, &logon, &mut out, false);
@@ -324,7 +342,7 @@ fn io_loop(
     let w_shutdown = Arc::clone(shutdown);
     let writer = std::thread::Builder::new()
         .name("fbsdk-io-writer".to_string())
-        .spawn(move || writer_loop(req_rx, wstream, w_evt, w_shutdown))
+        .spawn(move || writer_loop(req_rx, wstream, w_evt, w_shutdown, hb_secs))
         .ok();
     *writer_slot.lock().unwrap() = writer;
 
@@ -424,7 +442,8 @@ fn io_loop(
     }
 }
 
-/// SDK 心跳间隔（秒；FCP §9.5——Logon 协商 heart_bt_int=1s，取 2 倍宽限）。
+/// 心跳间隔默认值（秒）：Logon 未协商 heart_bt_int（=0）时使用；
+/// 协商值取 2 倍作发送宽限。
 const SDK_HEARTBEAT_SECS: u64 = 2;
 
 /// 出向写线程：阻塞等请求，立即编码落 socket（超时仅用于周期检查 shutdown
@@ -434,6 +453,7 @@ fn writer_loop(
     mut stream: TcpStream,
     evt_tx: std::sync::mpsc::Sender<Evt>,
     shutdown: Arc<AtomicBool>,
+    hb_secs: u64,
 ) {
     let mut last_heartbeat = std::time::Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
@@ -476,7 +496,7 @@ fn writer_loop(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // 空闲期心跳（发单频繁时由 Ok 分支刷新计时，不额外发送）
-                if last_heartbeat.elapsed() >= Duration::from_secs(SDK_HEARTBEAT_SECS) {
+                if last_heartbeat.elapsed() >= Duration::from_secs(hb_secs) {
                     let hb = Heartbeat {
                         last_recv_seq_num: 0,
                     };

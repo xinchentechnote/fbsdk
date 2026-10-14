@@ -6,7 +6,7 @@ package com.fbsdk;
  * 生命周期（CTP 同款）：
  *   FbTraderApi api = new FbTraderApi();
  *   api.registerSpi(spi);
- *   api.init("127.0.0.1:9100");
+ *   api.init("127.0.0.1:9100", "my-strategy", "token", 0, 0);
  *   api.reqOrderInsert(...);
  *   api.join();
  *   api.release();
@@ -33,10 +33,18 @@ public final class FbTraderApi {
         this.spi = spi;
     }
 
-    /** 启动：连接 → Logon → 交易循环。 */
-    public int init(String addr) {
+    /**
+     * 启动：连接 → Logon → 交易循环。立即返回，连接结果经回调通知。
+     *
+     * @param clientId      实例标识（不可为空）
+     * @param token         认证凭据（null/空串 = 匿名，不携带）
+     * @param heartBtInt    建议心跳秒数（0 = 使用柜台协商值）
+     * @param lastReportSeq 断线恢复：上次连续收到的最大回报序号
+     */
+    public int init(String addr, String clientId, String token,
+                    int heartBtInt, long lastReportSeq) {
         if (spi == null) throw new IllegalStateException("registerSpi must be called before init");
-        return nativeInit(handle, addr, spi);
+        return nativeInit(handle, addr, clientId, token, heartBtInt, lastReportSeq, spi);
     }
 
     /** 阻塞等待。 */
@@ -90,7 +98,8 @@ public final class FbTraderApi {
     // ---- native 绑定（JNI 实现见 Rust fbsdk-ffi/src/jni.rs）----
     private static native long nativeCreate();
     private static native void nativeDestroy(long handle);
-    private native int nativeInit(long handle, String addr, TraderSpi spi);
+    private native int nativeInit(long handle, String addr, String clientId, String token,
+                                  int heartBtInt, long lastReportSeq, TraderSpi spi);
     private native void nativeJoin(long handle);
     private native int nativeReqOrderInsert(long handle, long seq, long clOrdId, long qty,
                                             long pxMantissa, byte pxScale, int securityId,
