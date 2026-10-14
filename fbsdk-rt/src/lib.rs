@@ -621,3 +621,61 @@ fn cb_loop(mut spi: Box<dyn TraderSpi>, evt_rx: std::sync::mpsc::Receiver<Evt>) 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fcp_proto::business::order_confirm::OrderConfirm;
+
+    fn evt() -> Evt {
+        Evt::OrderConfirm(OrderConfirm::default())
+    }
+
+    #[test]
+    fn seq_tracker_in_order_and_duplicates() {
+        let mut t = SeqTracker::new();
+        let (out, sync) = t.feed(1, evt());
+        assert_eq!(out.len(), 1);
+        assert_eq!(sync, None);
+        assert!(!t.has_gap());
+
+        // 重复投喂（≤last）→ 丢弃
+        let (out, sync) = t.feed(1, evt());
+        assert!(out.is_empty());
+        assert_eq!(sync, None);
+    }
+
+    #[test]
+    fn seq_tracker_gap_holds_then_replays_in_order() {
+        let mut t = SeqTracker::new();
+
+        // 跳过 1 直接收 3 → 缓存并请求从 1 补发
+        let (out, sync) = t.feed(3, evt());
+        assert!(out.is_empty());
+        assert_eq!(sync, Some(1));
+        assert!(t.has_gap());
+        assert_eq!(t.next_needed(), 1);
+
+        // 补 2 仍缺 1 → 继续缓存，重申补发请求
+        let (out, sync) = t.feed(2, evt());
+        assert!(out.is_empty());
+        assert_eq!(sync, Some(1));
+
+        // 补 1 → 1/2/3 按序回放
+        let (out, sync) = t.feed(1, evt());
+        assert_eq!(out.len(), 3);
+        assert_eq!(sync, None);
+        assert!(!t.has_gap());
+    }
+
+    #[test]
+    fn seq_tracker_overflow_flags_when_gap_persists() {
+        let mut t = SeqTracker::new();
+        // 永不补 1，持续投喂 2..=MAX+2
+        for i in 2..=(MAX_HOLDBACK as u64 + 2) {
+            t.feed(i, evt());
+        }
+        assert!(t.overflowed);
+        assert!(t.has_gap());
+    }
+}
