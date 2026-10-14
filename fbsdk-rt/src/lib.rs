@@ -344,6 +344,7 @@ fn io_loop(
         let mut stream = match TcpStream::connect(&addr) {
             Ok(s) => s,
             Err(e) => {
+                log::warn!("fbsdk-io: connect {addr} failed: {e}");
                 let _ = evt_tx.send(Evt::Disconnected(format!("connect: {e}")));
                 sleep_shutdown_aware(shutdown, backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS));
@@ -389,6 +390,7 @@ fn io_loop(
             continue;
         }
         *conn.lock().unwrap() = Some(wstream);
+        log::info!("fbsdk-io: connected to {addr}");
         let _ = evt_tx.send(Evt::Connected);
 
         // 重连后缺口仍在 → 主动请求续传
@@ -496,7 +498,7 @@ fn io_loop(
                                     }));
                                 }
                                 Ok(Incoming::Session(_)) => {} // 心跳等
-                                Err(e) => eprintln!("fbsdk-io decode: {e}"),
+                                Err(e) => log::warn!("fbsdk-io decode: {e}"),
                             }
                         }
                     }
@@ -520,6 +522,7 @@ fn io_loop(
                     if let Some((_, since)) = gap_sync {
                         if since.elapsed() >= Duration::from_secs(1) {
                             let from = tracker.next_needed();
+                            log::debug!("fbsdk-io: resync from {from} not filled, retry");
                             send_report_sync(from, &mut stream);
                             gap_sync = Some((from, std::time::Instant::now()));
                         }
@@ -536,6 +539,7 @@ fn io_loop(
         if shutdown.load(Ordering::Relaxed) {
             return; // 主动关停：不发断开事件
         }
+        log::warn!("fbsdk-io: disconnected: {reason}; reconnect in {backoff:?}");
         let _ = evt_tx.send(Evt::Disconnected(reason));
         if cycle_start.elapsed() >= Duration::from_secs(RECONNECT_STABLE_SECS) {
             backoff = Duration::from_secs(RECONNECT_BACKOFF_INIT_SECS);
@@ -582,7 +586,8 @@ fn writer_loop(
                     stale = true;
                 }
                 if stale {
-                    drain_reqs(&req_rx);
+                    let dropped = drain_reqs(&req_rx);
+                    log::debug!("fbsdk-writer: dropped {dropped} stale request(s) on reconnect");
                     stale = conn.lock().unwrap().is_none();
                     continue;
                 }
@@ -591,6 +596,7 @@ fn writer_loop(
                 if conn_write(&conn, &out) {
                     last_heartbeat = std::time::Instant::now();
                 } else {
+                    log::warn!("fbsdk-writer: write failed, connection marked down");
                     stale = true;
                 }
             }
@@ -668,9 +674,13 @@ fn conn_write(conn: &Conn, data: &[u8]) -> bool {
     }
 }
 
-/// 清空请求通道（断线期间积压的过期请求）。
-fn drain_reqs(req_rx: &std::sync::mpsc::Receiver<Req>) {
-    while req_rx.try_recv().is_ok() {}
+/// 清空请求通道（断线期间积压的过期请求），返回丢弃数量。
+fn drain_reqs(req_rx: &std::sync::mpsc::Receiver<Req>) -> usize {
+    let mut n = 0;
+    while req_rx.try_recv().is_ok() {
+        n += 1;
+    }
+    n
 }
 
 fn dispatch_biz(
@@ -692,6 +702,7 @@ fn dispatch_biz(
     }
     if let Some(from) = sync_from {
         // 缺口：请求柜台从 from 补发（协议 §9.6）
+        log::info!("fbsdk-io: report gap detected, request resync from {from}");
         send_report_sync(from, stream);
         *gap_sync = Some((from, std::time::Instant::now()));
     } else if !tracker.has_gap() {

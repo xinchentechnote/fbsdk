@@ -21,6 +21,9 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 
 协议层经 git tag 消费 [fcp](https://github.com/xinchentechnote/fcp)（`fcp-proto` / `flexbin`，tag `v0.3.0`）。
 
+SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连、回报缺口补发、panic 边界等），
+调用方自行安装 logger 实现（如 `env_logger`）；未安装时日志静默。
+
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 cargo build --release        # LTO profile，产出 cdylib

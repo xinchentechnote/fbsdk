@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+log = "0.4"
 fbsdk-rt = { path = "../fbsdk-rt" }
 fcp-proto.workspace = true
 flexbin.workspace = true
