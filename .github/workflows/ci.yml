@@ -41,8 +41,8 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all --check
 
-      - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy（含 jni feature）
+        run: cargo clippy --workspace --all-targets --features fbsdk-ffi/jni -- -D warnings
 
       - name: test
         run: cargo test --workspace

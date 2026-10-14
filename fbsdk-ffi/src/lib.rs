@@ -417,6 +417,30 @@ pub(crate) fn req_cancel_internal(
     with_api(h as fb_sdk_handle, |api| api.req_order_cancel(m))
 }
 
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_query_account_internal(h: i64, account_id: u32) -> c_int {
+    with_api(h as fb_sdk_handle, |api| api.req_query_account(account_id))
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_query_position_internal(h: i64, account_id: u32, security_id: u32) -> c_int {
+    with_api(h as fb_sdk_handle, |api| {
+        api.req_query_position(account_id, security_id)
+    })
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_query_order_internal(h: i64, cl_ord_id: u64) -> c_int {
+    with_api(h as fb_sdk_handle, |api| api.req_query_order(cl_ord_id))
+}
+
+#[allow(dead_code)] // jni feature 关闭时未使用
+pub(crate) fn req_query_trade_internal(h: i64, cl_ord_id: u64, exec_id: u64) -> c_int {
+    with_api(h as fb_sdk_handle, |api| {
+        api.req_query_trade(cl_ord_id, exec_id)
+    })
+}
+
 /// 句柄 → API 引用的统一入口（空句柄/未初始化返回对应错误码）。
 fn with_api(
     h: fb_sdk_handle,

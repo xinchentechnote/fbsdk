@@ -32,4 +32,33 @@ public interface TraderSpi {
     /** 撤单失败 */
     void onCancelReject(long seqNum, long transactTime, long clOrdId, long origClOrdId,
                         int cxlRejReason, int ordStatus, int market, int securityId);
+
+    /** 资金查询应答（isLast 标记本批结束；价格 = mantissa × 10^scale） */
+    void onQueryAccountRsp(int sessionStatus, int accountId, int market,
+                           long availableMantissa, int availableScale,
+                           long frozenMantissa, int frozenScale,
+                           long totalEquityMantissa, int totalEquityScale,
+                           String currency, boolean isLast);
+
+    /** 持仓查询应答 */
+    void onQueryPositionRsp(int sessionStatus, int accountId, int securityId, int market,
+                            long totalQty, long leavesQty, long frozenQty,
+                            long costPriceMantissa, int costPriceScale,
+                            boolean hasMarketPx, long marketPxMantissa, int marketPxScale,
+                            boolean hasPnl, long pnlMantissa, int pnlScale,
+                            boolean isLast);
+
+    /** 当日委托查询应答 */
+    void onQueryOrderRsp(int sessionStatus, long clOrdId, int securityId, int market,
+                         int side, int ordStatus,
+                         long priceMantissa, int priceScale,
+                         long orderQty, long cumQty, long leavesQty, long transactTime,
+                         boolean isLast);
+
+    /** 当日成交查询应答（柜台应答不携带订单状态） */
+    void onQueryTradeRsp(int sessionStatus, long clOrdId, long execId, int securityId,
+                         int market, int side,
+                         long lastPxMantissa, int lastPxScale,
+                         long lastQty, long transactTime,
+                         boolean isLast);
 }
