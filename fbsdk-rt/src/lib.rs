@@ -240,16 +240,23 @@ impl Drop for FbTraderApi {
 // ---------------------------------------------------------------- IO 线程
 
 /// 回报序号跟踪器：缺口检测 + 有界 holdback 按序回放（协议 §9.7）。
+/// 缺口长时间未补齐（holdback 超过 [`MAX_HOLDBACK`]）标记 overflow，由 IO 线程断开。
 struct SeqTracker {
     last_applied: u64,
     holdback: std::collections::BTreeMap<u64, Evt>,
+    /// holdback 超限标记（只置位不清除；置位后应由上层断开会话）
+    overflowed: bool,
 }
+
+/// holdback 缓存上限：柜台长时间不补缺口说明会话已异常，继续缓存只会堆积内存。
+const MAX_HOLDBACK: usize = 4096;
 
 impl SeqTracker {
     fn new() -> Self {
         SeqTracker {
             last_applied: 0,
             holdback: std::collections::BTreeMap::new(),
+            overflowed: false,
         }
     }
     /// 投喂回报事件：返回**可按序分发**的事件序列。
@@ -264,12 +271,23 @@ impl SeqTracker {
             self.last_applied += 1;
             out.push(next);
         }
+        if self.holdback.len() > MAX_HOLDBACK {
+            self.overflowed = true;
+        }
         let sync = if !out.is_empty() {
             None // 补齐了
         } else {
             Some(self.last_applied + 1) // 真缺口：请求补发
         };
         (out, sync)
+    }
+    /// 是否存在未补齐的缺口。
+    fn has_gap(&self) -> bool {
+        !self.holdback.is_empty()
+    }
+    /// 缺口待补的起始序号。
+    fn next_needed(&self) -> u64 {
+        self.last_applied + 1
     }
 }
 
@@ -346,6 +364,13 @@ fn io_loop(
         .ok();
     *writer_slot.lock().unwrap() = writer;
 
+    // 接收侧活性：最近一次收到对端字节的时刻；超过宽限未收到任何字节视为会话死亡
+    // （半开连接对端宕机/网络静默断开时，读本线程不会自然报错）
+    let liveness = Duration::from_secs((hb_secs * 3).max(5));
+    let mut last_recv = std::time::Instant::now();
+    // 已发出 ReportSync 的缺口（from_seq, 发出时刻）：超时未补齐则重发
+    let mut gap_sync: Option<(u64, std::time::Instant)> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         // 读
         let mut tmp = [0u8; 4096];
@@ -355,6 +380,7 @@ fn io_loop(
                 return;
             }
             Ok(n) => {
+                last_recv = std::time::Instant::now();
                 rbuf.extend_from_slice(&tmp[..n]);
                 while let Ok(Some(total)) = frame::frame_len(&rbuf) {
                     if rbuf.len() < total {
@@ -364,7 +390,18 @@ fn io_loop(
                     if let Ok(f) = Frame::decode(&raw, &lim) {
                         match decode(&f, &lim) {
                             Ok(Incoming::Business(b)) => {
-                                dispatch_biz(b, &evt_tx, &mut seq_tracker, &mut stream)
+                                dispatch_biz(
+                                    b,
+                                    &evt_tx,
+                                    &mut seq_tracker,
+                                    &mut stream,
+                                    &mut gap_sync,
+                                );
+                                if seq_tracker.overflowed {
+                                    let _ = evt_tx
+                                        .send(Evt::Disconnected("report seq gap overflow".into()));
+                                    return;
+                                }
                             }
                             Ok(Incoming::Session(SessionMsg::QueryAccountRsp(r))) => {
                                 let _ = evt_tx.send(Evt::QueryAccountRsp(QueryAccountRspOwned {
@@ -433,7 +470,26 @@ fn io_loop(
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+                ) =>
+            {
+                // 活性检测：宽限期内未收到任何字节 → 断开（交由上层重连）
+                if last_recv.elapsed() >= liveness {
+                    let _ = evt_tx.send(Evt::Disconnected(format!(
+                        "liveness timeout: no data for {}s",
+                        liveness.as_secs()
+                    )));
+                    return;
+                }
+                // 缺口补发重试：ReportSync 发出超过 1s 仍未补齐 → 按当前
+                // 缺口起点重发（部分补齐后 last_applied 已推进）
+                if let Some((_, since)) = gap_sync {
+                    if since.elapsed() >= Duration::from_secs(1) {
+                        let from = seq_tracker.next_needed();
+                        send_report_sync(from, &mut stream);
+                        gap_sync = Some((from, std::time::Instant::now()));
+                    }
+                }
+            }
             Err(e) => {
                 let _ = evt_tx.send(Evt::Disconnected(format!("read: {e}")));
                 return;
@@ -519,6 +575,7 @@ fn dispatch_biz(
     evt_tx: &std::sync::mpsc::Sender<Evt>,
     tracker: &mut SeqTracker,
     stream: &mut TcpStream,
+    gap_sync: &mut Option<(u64, std::time::Instant)>,
 ) {
     let (seq, evt) = match b {
         FbSdkMsg::OrderConfirm(c) => (c.seq_num, Evt::OrderConfirm(c)),
@@ -532,11 +589,19 @@ fn dispatch_biz(
     }
     if let Some(from) = sync_from {
         // 缺口：请求柜台从 from 补发（协议 §9.6）
-        let sync = ReportSync { from_seq_num: from };
-        let mut out = Vec::new();
-        fcp_proto::encode_tlv_frame(0x004A, &sync, &mut out, false);
-        let _ = stream.write_all(&out);
+        send_report_sync(from, stream);
+        *gap_sync = Some((from, std::time::Instant::now()));
+    } else if !tracker.has_gap() {
+        *gap_sync = None; // 缺口已补齐，停止重发
     }
+}
+
+/// 请求柜台从 from 起补发回报（协议 §9.6）。
+fn send_report_sync(from: u64, stream: &mut TcpStream) {
+    let sync = ReportSync { from_seq_num: from };
+    let mut out = Vec::new();
+    fcp_proto::encode_tlv_frame(0x004A, &sync, &mut out, false);
+    let _ = stream.write_all(&out);
 }
 
 // ---------------------------------------------------------------- 回调线程
