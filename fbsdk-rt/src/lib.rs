@@ -1,12 +1,12 @@
 //! # fbsdk-rt
 //!
-//! FB-SDK Trader SDK 运行时（M3，CTP-like）。
+//! FB-SDK Trader SDK 运行时（CTP-like）。
 //!
 //! * **Api/Spi 分离**：`FbTraderApi`（线程安全请求接口）+ `TraderSpi`（用户回调 trait）
 //! * **IO/回调线程隔离**：IO 线程只做网络读写，回调线程只做 Spi 分发
 //! * 生命周期：`create → register_spi → init(addr) →（交易）→ join`
 //!
-//! M3 版本：同步阻塞 IO + mpsc 双通道（请求→IO / 事件→回调），保持最简正确结构。
+//! 实现形态：同步阻塞 IO + mpsc 双通道（请求→IO / 事件→回调），保持最简正确结构。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -214,7 +214,7 @@ impl FbTraderApi {
 
 // ---------------------------------------------------------------- IO 线程
 
-/// 回报序号跟踪器（M5）：缺口检测 + 有界 holdback 按序回放（协议 §9.7）。
+/// 回报序号跟踪器：缺口检测 + 有界 holdback 按序回放（协议 §9.7）。
 struct SeqTracker {
     last_applied: u64,
     holdback: std::collections::BTreeMap<u64, Evt>,
@@ -250,8 +250,7 @@ impl SeqTracker {
 
 /// 连接 + 读循环；返回出向写线程句柄（连接失败时为 None）。
 ///
-/// 读/写分线程：请求经 mpsc 由写线程直接落 socket，不等读超时轮询窗口
-/// （原实现在 50ms 读超时后顺手写，出向延迟被定时器支配）。
+/// 读/写分线程：请求经 mpsc 由写线程直接落 socket，不等读超时轮询窗口。
 fn io_loop(
     addr: &str,
     req_rx: std::sync::mpsc::Receiver<Req>,

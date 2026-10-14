@@ -125,7 +125,7 @@ pub trait TraderSpi: Send + 'static {
     /// 撤单失败
     fn on_cancel_reject(&mut self, _reject: &CancelReject);
 
-    // ---- 查询应答（M4e；可能多条，is_last 标记结束） ----
+    // ---- 查询应答（可能多条，is_last 标记结束） ----
 
     /// 资金查询应答
     fn on_query_account_rsp(&mut self, _rsp: &QueryAccountRspOwned) {}

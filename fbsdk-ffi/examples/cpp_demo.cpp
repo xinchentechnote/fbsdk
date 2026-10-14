@@ -1,12 +1,12 @@
 // C++ demo：CTP-like 用法示例（编译验证 + 逻辑演示）。
 //
-// 编译（在 rust/ 目录）：
+// 编译（仓库根目录）：
 //   cargo build --release -p fbsdk-ffi
 //   clang++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_demo.cpp \
 //       -I fbsdk-ffi/include -L target/release -lfbsdk_ffi -o cpp_demo
 //   ./cpp_demo 127.0.0.1:9100
 //
-// 运行需要柜台（或 counter-sim）监听在指定地址。
+// 运行需要柜台（或模拟柜台）监听在指定地址。
 
 #include "fb_sdk.hpp"
 #include <cstdio>
@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
     order.seq_num = 1;
     order.cl_ord_id = 100000001;
     order.order_qty = 100;
-    order.price = FbDecimal{1700000000, -4}; // 170000.0000 定点 = 1700.55? 示意
+    order.price = FbDecimal{170055, -2}; // 1700.55
     order.security_id = 600519;
     order.market = 1; // SSE
     order.side = 1;   // Buy

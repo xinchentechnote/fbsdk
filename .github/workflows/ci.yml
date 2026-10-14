@@ -24,17 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux x86_64 + macOS ARM64：覆盖两种主流部署架构
+        # 按需扩展：os: [ubuntu-latest, macos-latest, windows-latest]
         os: [macos-latest]
-        # os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      # 依赖私有协议仓库 xinchentechnote/fcp（git tag），
-      # 匿名拉取 404；FCP_READ_TOKEN 为对该仓库只读的 fine-grained PAT
-      - name: 配置私有 fcp 仓库拉取凭证
-        run: git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fcp.git".insteadOf "https://github.com/xinchentechnote/fcp.git"
 
       - uses: dtolnay/rust-toolchain@1.92
         with:

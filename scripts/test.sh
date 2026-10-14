@@ -1,6 +1,5 @@
 #!/bin/sh
 # 本地全量验证：fmt / clippy / 单测+集成测（与 CI 同一套检查）
-# （SDK ↔ 柜台互测集成测试在 flex-bin 仓库的 fbsdk-interop crate 内，随其 CI/脚本执行）
 set -eu
 cd "$(dirname "$0")/.."
 

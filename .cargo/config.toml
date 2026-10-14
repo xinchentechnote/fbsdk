@@ -1,4 +1,0 @@
-# 走系统 git CLI 拉私有 git 依赖（libgit2 不认系统凭证助手，https 认证会失败；
-# 私有 fcp 仓库的 url.insteadOf 改写同样只对 git CLI 生效）
-[net]
-git-fetch-with-cli = true
