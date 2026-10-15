@@ -31,8 +31,19 @@ SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连�
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 cargo build --release        # LTO profile，产出 cdylib
+cargo bench                  # criterion 基准（见下节）
 ./scripts/build_cpp.sh       # C/C++ 接入产物打包：include + cdylib + demo → dist/
 ```
+
+## 基准
+
+`cargo bench`（criterion，结果落 `target/criterion/`，对比基线用 `--save-baseline`）：
+
+| 基准 | 覆盖 |
+|---|---|
+| `fbsdk-rt/benches/pipeline.rs` `encode/*` / `decode/*` | 单帧编解码微基准：请求编码（写线程）、回报解码全路径（frame 定界 → `Frame::decode` → 业务解码，IO 线程） |
+| `fbsdk-rt/benches/pipeline.rs` `e2e/*` | 真实 socket + IO/写/回调三线程：`order_roundtrip` 下单回路时延（提交→线上→解码→序号跟踪→回调）、`report_flood` 回报持续接收吞吐 |
+| `fbsdk-ffi/benches/pod.rs` `pod/*` | FFI 边界 POD ↔ FB-SDK 消息转换（每条消息过桥开销） |
 
 ## 版本
 

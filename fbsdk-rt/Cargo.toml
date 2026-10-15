@@ -9,3 +9,10 @@ license.workspace = true
 log = "0.4"
 fcp-proto.workspace = true
 flexbin.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "pipeline"
+harness = false

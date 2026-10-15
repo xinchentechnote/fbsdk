@@ -15,6 +15,13 @@ fcp-proto.workspace = true
 flexbin.workspace = true
 jni = { version = "0.21", optional = true }
 
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "pod"
+harness = false
+
 [features]
 # Java JNI 绑定（符号并入同一 cdylib；Java 侧见 java/com/fbsdk/）
 jni = ["dep:jni"]
