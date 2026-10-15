@@ -19,6 +19,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # fcp 开源前为私有仓库，匿名拉取 403；未配置 secret 时下方凭证步骤自动跳过
+  FCP_READ_TOKEN: ${{ secrets.XC_READ_TOKEN }}
 
 jobs:
   test:
@@ -31,10 +33,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: 配置私有仓库拉取凭证
-        run: |
-          git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fcp.git".insteadOf "https://github.com/xinchentechnote/fcp.git"
 
+      # fcp 开源前的临时凭证：对该仓库只读的 fine-grained PAT，经 insteadOf 注入
+      # 拉取 URL。注意 insteadOf 只对 git CLI 生效，cargo 须走 CLI 拉取——依赖
+      # .cargo/config.toml 的 net.git-fetch-with-cli = true，两者缺一即 403。
+      # fcp 开源后：移除本步与 env.FCP_READ_TOKEN；.cargo/config.toml 可一并移除。
+      - name: 配置 fcp 私有仓库拉取凭证
+        if: env.FCP_READ_TOKEN != ''
+        run: >
+          git config --global
+          url."https://x-access-token:${FCP_READ_TOKEN}@github.com/xinchentechnote/fcp.git".insteadOf
+          "https://github.com/xinchentechnote/fcp.git"
 
       - uses: dtolnay/rust-toolchain@1.92
         with:

@@ -21,6 +21,10 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 
 协议层经 git tag 消费 [fcp](https://github.com/xinchentechnote/fcp)（`fcp-proto` / `flexbin`，tag `v0.3.0`）。
 
+> fcp 暂为私有仓库（开源排期在前）：本地构建走系统 git 凭证，CI 需对该仓库
+> 只读的 fine-grained PAT 配为 secret `XC_READ_TOKEN`（凭证注入步骤与
+> `.cargo/config.toml` 的 `git-fetch-with-cli` 为配套项，fcp 开源后一并移除）。
+
 SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连、回报缺口补发、panic 边界等），
 调用方自行安装 logger 实现（如 `env_logger`）；未安装时日志静默。
 
