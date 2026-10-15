@@ -163,7 +163,9 @@ fn bench_config() -> SdkConfig {
 }
 
 /// mock 柜台（订单回路）：Logon 后把每笔 NewOrderSingle 回以 OrderConfirm
-/// （回报序号本连接内自 1 递增，cl_ord_id 回显）。客户端断开即退出。
+/// （回报序号本连接内自 1 递增，cl_ord_id 回显）。确认帧攒批落 socket——
+/// 与 Java/C++ 侧 mock 同构，逐帧一次 write 的 syscall 开销会反压接收路径，
+/// 使测量退化成 mock 自己的写吞吐。客户端断开即退出。
 fn spawn_echo_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("bench-mock-exchange".into())
@@ -171,6 +173,7 @@ fn spawn_echo_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
             let (mut stream, _) = listener.accept().unwrap();
             let lim = Limits::default();
             let mut rbuf = Vec::with_capacity(4096);
+            let mut out = Vec::with_capacity(32 * 1024);
             let mut report_seq = 0u64;
             let mut tmp = [0u8; 4096];
             loop {
@@ -194,13 +197,13 @@ fn spawn_echo_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
                             cl_ord_id: nos.cl_ord_id,
                             ..sample_confirm(report_seq)
                         };
-                        let mut out = Vec::new();
                         encode_fastpath_frame(&confirm, &mut out, false);
-                        if stream.write_all(&out).is_err() {
-                            return;
-                        }
                     }
                 }
+                if !out.is_empty() && stream.write_all(&out).is_err() {
+                    return;
+                }
+                out.clear();
             }
         })
         .unwrap()
@@ -256,15 +259,18 @@ fn bench_report_flood(c: &mut Criterion) {
         .name("bench-mock-flood".into())
         .spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let mut batch = Vec::with_capacity(32 * 1024);
             let mut seq = 0u64;
             loop {
+                if batch.len() >= 32 * 1024 - 128 {
+                    if stream.write_all(&batch).is_err() {
+                        return;
+                    }
+                    batch.clear();
+                }
                 seq += 1;
                 let confirm = sample_confirm(seq);
-                let mut out = Vec::new();
-                encode_fastpath_frame(&confirm, &mut out, false);
-                if stream.write_all(&out).is_err() {
-                    return;
-                }
+                encode_fastpath_frame(&confirm, &mut batch, false);
             }
         })
         .unwrap();
