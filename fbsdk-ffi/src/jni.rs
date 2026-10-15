@@ -3,23 +3,40 @@
 //! Java 侧：`com.fbsdk.FbTraderApi` / `com.fbsdk.TraderSpi`（见 java/com/fbsdk/）。
 //!
 //! 设计要点：
-//! * `nativeInit` 捕获 JavaVM + 创建 SPI 全局引用 + 校验回调方法签名（一次完成）
+//! * `nativeInit` 捕获 JavaVM + 创建 SPI 全局引用 + 解析并缓存全部回调
+//!   `JMethodID`（一次完成：既做签名校验——与 TraderSpi.java 不符时 init 即刻
+//!   失败——又免去每条回报回调的 `GetMethodID` 字符串查找）
 //! * 回调线程经 `attach_current_thread` 附加 JVM 后调用接口方法（原始类型签名——
 //!   避免 POJO 字段映射的 JNI 样板；Java 侧可再包装为对象）
 //! * `nativeDestroy` 释放全局引用；VM 关闭前 DestroyJavaVM 由 JVM 生命周期管理
 
 #![allow(non_snake_case)]
 
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::{JNIEnv, JavaVM};
 use std::sync::OnceLock;
 
 static VM: OnceLock<JavaVM> = OnceLock::new();
 
-/// JNI SPI 桥：全局引用。
+/// 回调方法 ID（`JMethodID` 跨线程有效，随类存活——init 后类不会被卸载）。
+struct SpiMethods {
+    connected: JMethodID,
+    disconnected: JMethodID,
+    confirm: JMethodID,
+    trade: JMethodID,
+    cancel_reject: JMethodID,
+    account_rsp: JMethodID,
+    position_rsp: JMethodID,
+    order_qry_rsp: JMethodID,
+    trade_qry_rsp: JMethodID,
+}
+
+/// JNI SPI 桥：全局引用 + 缓存的回调方法 ID。
 struct JniSpi {
     vm: JavaVM,
     spi: GlobalRef,
+    m: SpiMethods,
 }
 
 impl JniSpi {
@@ -27,118 +44,169 @@ impl JniSpi {
         let vm = env.get_java_vm()?;
         let spi_ref = env.new_global_ref(spi)?;
         let cls = env.get_object_class(spi)?;
-        // 预解析全部回调方法做签名校验：与 TraderSpi.java 不符时 init 即刻失败
-        for (name, sig) in [
-            ("onFrontConnected", "()V"),
-            ("onFrontDisconnected", "(Ljava/lang/String;)V"),
-            ("onOrderConfirm", "(JJJJJJJIIIIIIZ)V"),
-            ("onTrade", "(JJJJJJJJIIIII)V"),
-            ("onCancelReject", "(JJJJIIII)V"),
-            ("onQueryAccountRsp", "(IIIJIJIJILjava/lang/String;Z)V"),
-            ("onQueryPositionRsp", "(IIIIJJJJIZJIZJIZ)V"),
-            ("onQueryOrderRsp", "(IJIIIJIJJJJZ)V"),
-            ("onQueryTradeRsp", "(IJJIIJIJJZ)V"),
-        ] {
-            env.get_method_id(&cls, name, sig)?;
+        // 一次解析全部回调方法：签名不符（TraderSpi.java 漂移）init 即刻失败
+        let m = SpiMethods {
+            connected: env.get_method_id(&cls, "onFrontConnected", "()V")?,
+            disconnected: env.get_method_id(
+                &cls,
+                "onFrontDisconnected",
+                "(Ljava/lang/String;)V",
+            )?,
+            confirm: env.get_method_id(&cls, "onOrderConfirm", "(JJJJJJJIIIIIIZ)V")?,
+            trade: env.get_method_id(&cls, "onTrade", "(JJJJJJJJIIIII)V")?,
+            cancel_reject: env.get_method_id(&cls, "onCancelReject", "(JJJJIIII)V")?,
+            account_rsp: env.get_method_id(
+                &cls,
+                "onQueryAccountRsp",
+                "(IIIJIJIJILjava/lang/String;Z)V",
+            )?,
+            position_rsp: env.get_method_id(&cls, "onQueryPositionRsp", "(IIIIJJJJIZJIZJIZ)V")?,
+            order_qry_rsp: env.get_method_id(&cls, "onQueryOrderRsp", "(IJIIIIJIJJJJZ)V")?,
+            trade_qry_rsp: env.get_method_id(&cls, "onQueryTradeRsp", "(IJJIIIJIJJZ)V")?,
+        };
+        Ok(JniSpi {
+            vm,
+            spi: spi_ref,
+            m,
+        })
+    }
+}
+
+const VOID: ReturnType = ReturnType::Primitive(Primitive::Void);
+
+impl JniSpi {
+    /// 在（可能未附加的）回调线程上执行 JNI 调用。
+    ///
+    /// scoped `attach_current_thread` 会在 guard drop 时真实 detach 线程——
+    /// 每条回报一对待久的 Attach/Detach（~µs 级）成为回调吞吐瓶颈；
+    /// 故首次调用改为 daemon 永久附加（不阻塞 JVM 退出），之后
+    /// `attach_current_thread` 对已附加线程走 TLS 快路径（不 detach）。
+    fn with_env(&self, f: impl FnOnce(&mut JNIEnv)) {
+        thread_local! {
+            static ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
-        Ok(JniSpi { vm, spi: spi_ref })
+        ATTACHED.with(|attached| {
+            if !attached.get() {
+                if self.vm.attach_current_thread_as_daemon().is_err() {
+                    return;
+                }
+                attached.set(true);
+            }
+            if let Ok(mut env) = self.vm.attach_current_thread() {
+                f(&mut env);
+            }
+        });
     }
 }
 
 impl fbsdk_rt::TraderSpi for JniSpi {
     fn on_front_connected(&mut self) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(self.spi.as_obj(), "onFrontConnected", "()V", &[]);
-        }
+        self.with_env(|env| {
+            let _ = unsafe {
+                env.call_method_unchecked(self.spi.as_obj(), self.m.connected, VOID, &[])
+            };
+        });
     }
 
     fn on_disconnected(&mut self, reason: &str) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
+        self.with_env(|env| {
             let jreason = env.new_string(reason).ok();
             let null_obj = JObject::null();
             let obj = jreason.map(JObject::from).unwrap_or(null_obj);
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onFrontDisconnected",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&obj)],
-            );
-        }
+            let args: [JValue; 1] = [JValue::Object(&obj)];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.disconnected,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_order_confirm(&mut self, c: &fcp_proto::business::order_confirm::OrderConfirm) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onOrderConfirm",
-                "(JJJJJJJIIIIIIIZ)V",
-                &[
-                    JValue::Long(c.seq_num as i64),
-                    JValue::Long(c.transact_time.as_nanos()),
-                    JValue::Long(c.cl_ord_id.get() as i64),
-                    JValue::Long(c.orig_cl_ord_id.map_or(0, |v| v.get()) as i64),
-                    JValue::Long(c.order_qty),
-                    JValue::Long(c.leaves_qty),
-                    JValue::Long(0), // 占位：cum_qty 确认报文未携带
-                    JValue::Int(c.exec_type.raw() as i32),
-                    JValue::Int(c.ord_status.raw() as i32),
-                    JValue::Int(c.security_id.get() as i32),
-                    JValue::Int(c.market.raw() as i32),
-                    JValue::Int(c.side.raw() as i32),
-                    JValue::Int(c.ord_rej_reason.unwrap_or(0) as i32),
-                    JValue::Bool(u8::from(c.ord_rej_reason.is_some()) as jni::sys::jboolean),
-                ],
-            );
-        }
+        self.with_env(|env| {
+            let args: [JValue; 14] = [
+                JValue::Long(c.seq_num as i64),
+                JValue::Long(c.transact_time.as_nanos()),
+                JValue::Long(c.cl_ord_id.get() as i64),
+                JValue::Long(c.orig_cl_ord_id.map_or(0, |v| v.get()) as i64),
+                JValue::Long(c.order_qty),
+                JValue::Long(c.leaves_qty),
+                JValue::Long(0), // 占位：cum_qty 确认报文未携带
+                JValue::Int(c.exec_type.raw() as i32),
+                JValue::Int(c.ord_status.raw() as i32),
+                JValue::Int(c.security_id.get() as i32),
+                JValue::Int(c.market.raw() as i32),
+                JValue::Int(c.side.raw() as i32),
+                JValue::Int(c.ord_rej_reason.unwrap_or(0) as i32),
+                JValue::Bool(u8::from(c.ord_rej_reason.is_some()) as jni::sys::jboolean),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.confirm,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_trade(&mut self, t: &fcp_proto::business::trade::Trade) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onTrade",
-                "(JJJJJJJJIIIII)V".replace(" ", "").as_str(),
-                &[
-                    JValue::Long(t.seq_num as i64),
-                    JValue::Long(t.transact_time.as_nanos()),
-                    JValue::Long(t.cl_ord_id.get() as i64),
-                    JValue::Long(t.exec_id.get() as i64),
-                    JValue::Long(t.last_qty),
-                    JValue::Long(t.cum_qty),
-                    JValue::Long(t.leaves_qty),
-                    JValue::Long(t.last_px.mantissa),
-                    JValue::Int(t.last_px.scale as i32),
-                    JValue::Int(t.security_id.get() as i32),
-                    JValue::Int(t.market.raw() as i32),
-                    JValue::Int(t.side.raw() as i32),
-                    JValue::Int(t.ord_status.raw() as i32),
-                ],
-            );
-        }
+        self.with_env(|env| {
+            let args: [JValue; 13] = [
+                JValue::Long(t.seq_num as i64),
+                JValue::Long(t.transact_time.as_nanos()),
+                JValue::Long(t.cl_ord_id.get() as i64),
+                JValue::Long(t.exec_id.get() as i64),
+                JValue::Long(t.last_qty),
+                JValue::Long(t.cum_qty),
+                JValue::Long(t.leaves_qty),
+                JValue::Long(t.last_px.mantissa),
+                JValue::Int(t.last_px.scale as i32),
+                JValue::Int(t.security_id.get() as i32),
+                JValue::Int(t.market.raw() as i32),
+                JValue::Int(t.side.raw() as i32),
+                JValue::Int(t.ord_status.raw() as i32),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.trade,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_cancel_reject(&mut self, r: &fcp_proto::business::cancel_reject::CancelReject) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onCancelReject",
-                "(JJJJIIII)V",
-                &[
-                    JValue::Long(r.seq_num as i64),
-                    JValue::Long(r.transact_time.as_nanos()),
-                    JValue::Long(r.cl_ord_id.get() as i64),
-                    JValue::Long(r.orig_cl_ord_id.get() as i64),
-                    JValue::Int(r.cxl_rej_reason as i32),
-                    JValue::Int(r.ord_status.raw() as i32),
-                    JValue::Int(r.market.raw() as i32),
-                    JValue::Int(r.security_id.get() as i32),
-                ],
-            );
-        }
+        self.with_env(|env| {
+            let args: [JValue; 8] = [
+                JValue::Long(r.seq_num as i64),
+                JValue::Long(r.transact_time.as_nanos()),
+                JValue::Long(r.cl_ord_id.get() as i64),
+                JValue::Long(r.orig_cl_ord_id.get() as i64),
+                JValue::Int(r.cxl_rej_reason as i32),
+                JValue::Int(r.ord_status.raw() as i32),
+                JValue::Int(r.market.raw() as i32),
+                JValue::Int(r.security_id.get() as i32),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.cancel_reject,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_query_account_rsp(&mut self, r: &fbsdk_rt::spi::QueryAccountRspOwned) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
+        self.with_env(|env| {
             let currency = match r.currency.as_deref() {
                 Some(s) => env
                     .new_string(s)
@@ -146,103 +214,115 @@ impl fbsdk_rt::TraderSpi for JniSpi {
                     .unwrap_or(JObject::null()),
                 None => JObject::null(),
             };
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onQueryAccountRsp",
-                "(IIIJIJIJILjava/lang/String;Z)V",
-                &[
-                    JValue::Int(r.session_status as i32),
-                    JValue::Int(r.account_id as i32),
-                    JValue::Int(r.market.raw() as i32),
-                    JValue::Long(r.available.mantissa),
-                    JValue::Int(r.available.scale as i32),
-                    JValue::Long(r.frozen.mantissa),
-                    JValue::Int(r.frozen.scale as i32),
-                    JValue::Long(r.total_equity.mantissa),
-                    JValue::Int(r.total_equity.scale as i32),
-                    JValue::Object(&currency),
-                    JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
-                ],
-            );
-        }
+            let args: [JValue; 11] = [
+                JValue::Int(r.session_status as i32),
+                JValue::Int(r.account_id as i32),
+                JValue::Int(r.market.raw() as i32),
+                JValue::Long(r.available.mantissa),
+                JValue::Int(r.available.scale as i32),
+                JValue::Long(r.frozen.mantissa),
+                JValue::Int(r.frozen.scale as i32),
+                JValue::Long(r.total_equity.mantissa),
+                JValue::Int(r.total_equity.scale as i32),
+                JValue::Object(&currency),
+                JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.account_rsp,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_query_position_rsp(&mut self, r: &fbsdk_rt::spi::QueryPositionRspOwned) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
+        self.with_env(|env| {
             let px = r.market_px.unwrap_or_default();
             let pnl = r.pnl.unwrap_or_default();
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onQueryPositionRsp",
-                "(IIIIJJJJIZJIZJIZ)V",
-                &[
-                    JValue::Int(r.session_status as i32),
-                    JValue::Int(r.account_id as i32),
-                    JValue::Int(r.security_id as i32),
-                    JValue::Int(r.market.raw() as i32),
-                    JValue::Long(r.total_qty),
-                    JValue::Long(r.leaves_qty),
-                    JValue::Long(r.frozen_qty),
-                    JValue::Long(r.cost_price.mantissa),
-                    JValue::Int(r.cost_price.scale as i32),
-                    JValue::Bool(u8::from(r.market_px.is_some()) as jni::sys::jboolean),
-                    JValue::Long(px.mantissa),
-                    JValue::Int(px.scale as i32),
-                    JValue::Bool(u8::from(r.pnl.is_some()) as jni::sys::jboolean),
-                    JValue::Long(pnl.mantissa),
-                    JValue::Int(pnl.scale as i32),
-                    JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
-                ],
-            );
-        }
+            let args: [JValue; 16] = [
+                JValue::Int(r.session_status as i32),
+                JValue::Int(r.account_id as i32),
+                JValue::Int(r.security_id as i32),
+                JValue::Int(r.market.raw() as i32),
+                JValue::Long(r.total_qty),
+                JValue::Long(r.leaves_qty),
+                JValue::Long(r.frozen_qty),
+                JValue::Long(r.cost_price.mantissa),
+                JValue::Int(r.cost_price.scale as i32),
+                JValue::Bool(u8::from(r.market_px.is_some()) as jni::sys::jboolean),
+                JValue::Long(px.mantissa),
+                JValue::Int(px.scale as i32),
+                JValue::Bool(u8::from(r.pnl.is_some()) as jni::sys::jboolean),
+                JValue::Long(pnl.mantissa),
+                JValue::Int(pnl.scale as i32),
+                JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.position_rsp,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_query_order_rsp(&mut self, r: &fbsdk_rt::spi::QueryOrderRspOwned) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onQueryOrderRsp",
-                "(IJIIIJIJJJJZ)V",
-                &[
-                    JValue::Int(r.session_status as i32),
-                    JValue::Long(r.cl_ord_id as i64),
-                    JValue::Int(r.security_id as i32),
-                    JValue::Int(r.market.raw() as i32),
-                    JValue::Int(r.side as i32),
-                    JValue::Int(r.ord_status as i32),
-                    JValue::Long(r.price.mantissa),
-                    JValue::Int(r.price.scale as i32),
-                    JValue::Long(r.order_qty),
-                    JValue::Long(r.cum_qty),
-                    JValue::Long(r.leaves_qty),
-                    JValue::Long(r.transact_time),
-                    JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
-                ],
-            );
-        }
+        self.with_env(|env| {
+            let args: [JValue; 13] = [
+                JValue::Int(r.session_status as i32),
+                JValue::Long(r.cl_ord_id as i64),
+                JValue::Int(r.security_id as i32),
+                JValue::Int(r.market.raw() as i32),
+                JValue::Int(r.side as i32),
+                JValue::Int(r.ord_status as i32),
+                JValue::Long(r.price.mantissa),
+                JValue::Int(r.price.scale as i32),
+                JValue::Long(r.order_qty),
+                JValue::Long(r.cum_qty),
+                JValue::Long(r.leaves_qty),
+                JValue::Long(r.transact_time),
+                JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.order_qry_rsp,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 
     fn on_query_trade_rsp(&mut self, r: &fbsdk_rt::spi::QueryTradeRspOwned) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.spi.as_obj(),
-                "onQueryTradeRsp",
-                "(IJJIIJIJJZ)V",
-                &[
-                    JValue::Int(r.session_status as i32),
-                    JValue::Long(r.cl_ord_id as i64),
-                    JValue::Long(r.exec_id as i64),
-                    JValue::Int(r.security_id as i32),
-                    JValue::Int(r.market.raw() as i32),
-                    JValue::Int(r.side as i32),
-                    JValue::Long(r.last_px.mantissa),
-                    JValue::Int(r.last_px.scale as i32),
-                    JValue::Long(r.last_qty),
-                    JValue::Long(r.transact_time),
-                    JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
-                ],
-            );
-        }
+        self.with_env(|env| {
+            let args: [JValue; 11] = [
+                JValue::Int(r.session_status as i32),
+                JValue::Long(r.cl_ord_id as i64),
+                JValue::Long(r.exec_id as i64),
+                JValue::Int(r.security_id as i32),
+                JValue::Int(r.market.raw() as i32),
+                JValue::Int(r.side as i32),
+                JValue::Long(r.last_px.mantissa),
+                JValue::Int(r.last_px.scale as i32),
+                JValue::Long(r.last_qty),
+                JValue::Long(r.transact_time),
+                JValue::Bool(u8::from(r.is_last) as jni::sys::jboolean),
+            ];
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    self.spi.as_obj(),
+                    self.m.trade_qry_rsp,
+                    VOID,
+                    &args.each_ref().map(JValue::as_jni),
+                )
+            };
+        });
     }
 }
 
@@ -251,16 +331,13 @@ impl fbsdk_rt::TraderSpi for JniSpi {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeCreate(
-    _env: &mut JNIEnv,
-    _cls: JClass,
-) -> i64 {
+pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeCreate(_env: JNIEnv, _cls: JClass) -> i64 {
     super::create_handle_internal() as i64
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeDestroy(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
 ) {
@@ -269,7 +346,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeDestroy(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
-    env: &mut JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     handle: i64,
     addr: JString<'local>,
@@ -289,13 +366,13 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
             .ok()
             .map(|v| v.to_string_lossy().into_owned())
     };
-    let addr = match get_str(env, &addr) {
+    let addr = match get_str(&mut env, &addr) {
         Some(s) => s,
         None => return super::FB_ERR_NULL_HANDLE,
     };
-    let client_id = get_str(env, &client_id).unwrap_or_default();
-    let token = get_str(env, &token).unwrap_or_default();
-    let bridge = match JniSpi::new(env, &spi) {
+    let client_id = get_str(&mut env, &client_id).unwrap_or_default();
+    let token = get_str(&mut env, &token).unwrap_or_default();
+    let bridge = match JniSpi::new(&mut env, &spi) {
         Ok(b) => b,
         Err(_) => return super::FB_ERR_SEND_FAILED,
     };
@@ -312,7 +389,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeInit<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeJoin(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
 ) {
@@ -321,7 +398,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeJoin(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderInsert(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     cl_ord_id: i64,
@@ -352,7 +429,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderInsert(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderCancel(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     cl_ord_id: i64,
@@ -376,7 +453,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqOrderCancel(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryAccount(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     account_id: i32,
@@ -386,7 +463,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryAccount(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryPosition(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     account_id: i32,
@@ -397,7 +474,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryPosition(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryOrder(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     cl_ord_id: i64,
@@ -407,7 +484,7 @@ pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryOrder(
 
 #[no_mangle]
 pub extern "system" fn Java_com_fbsdk_FbTraderApi_nativeReqQueryTrade(
-    _env: &mut JNIEnv,
+    _env: JNIEnv,
     _cls: JClass,
     handle: i64,
     cl_ord_id: i64,

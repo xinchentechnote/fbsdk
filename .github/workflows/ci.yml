@@ -75,6 +75,20 @@ jobs:
           clang++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_demo.cpp \
               -Ifbsdk-ffi/include -L target/release -lfbsdk_ffi -o cpp_demo
 
+      - name: C++ 基准编译
+        run: |
+          c++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_bench.cpp \
+              -Ifbsdk-ffi/include -L target/release -lfbsdk_ffi -o cpp_bench
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 含 JMH 基准（test classpath）编译；运行基准另见 scripts/bench_java.sh
+      - name: Java（Maven）编译
+        run: mvn -q -f java/pom.xml test-compile
+
       - name: C++ 接入产物打包
         run: ./scripts/build_cpp.sh
 

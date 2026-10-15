@@ -4,10 +4,11 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 
 ## 成员
 
-| crate | 说明 |
+| crate/目录 | 说明 |
 |---|---|
 | `fbsdk-rt` | Trader SDK 运行时：CTP-like Api/Spi，IO/写/回调三线程分离 |
-| `fbsdk-ffi` | C ABI cdylib：句柄 API + 回调表 + POD 消息直传；`jni` feature 将 JNI 符号并入同一 cdylib（Java 侧见 `java/com/fbsdk/`） |
+| `fbsdk-ffi` | C ABI cdylib：句柄 API + 回调表 + POD 消息直传；`jni` feature 将 JNI 符号并入同一 cdylib |
+| `java` | Java 绑定 Maven 工程：`FbTraderApi` / `TraderSpi`（JNI 桥） |
 
 ## 关键文件
 
@@ -15,7 +16,10 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 |---|---|
 | `fbsdk-ffi/include/fb_sdk.h` / `fb_sdk.hpp` | C/C++ 侧头文件（与 `tests/layout.rs` 的 POD 布局断言互为对拍，结构变更必须两侧同步） |
 | `fbsdk-ffi/examples/cpp_demo.cpp` | C++ 接入示例 |
-| `java/com/fbsdk/` | Java 绑定：`FbTraderApi` / `TraderSpi` |
+| `fbsdk-ffi/examples/cpp_bench.cpp` | C++ 接入层基准 |
+| `fbsdk-ffi/examples/gen_report_fixture.rs` | Java/C++ 基准共用的回报模板帧生成器（fcp tag 升级后重跑） |
+| `java/src/main/java/com/fbsdk/` | Java 绑定：`FbTraderApi` / `TraderSpi` |
+| `java/src/test/java/com/fbsdk/` | JMH 基准 + mock 柜台 |
 
 ## 依赖与验证
 
@@ -31,19 +35,26 @@ SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连�
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 cargo build --release        # LTO profile，产出 cdylib
-cargo bench                  # criterion 基准（见下节）
+cargo bench                  # Rust 管线基准（见下节）
+./scripts/bench_java.sh      # Java 绑定基准（JMH；内部构建 jni cdylib）
+./scripts/bench_cpp.sh       # C++ 接入层基准
 ./scripts/build_cpp.sh       # C/C++ 接入产物打包：include + cdylib + demo → dist/
 ```
 
 ## 基准
 
-`cargo bench`（criterion，结果落 `target/criterion/`，对比基线用 `--save-baseline`）：
+三层基准测同一套管线，差值即各语言绑定层（C ABI / JNI）的附加成本：
 
 | 基准 | 覆盖 |
 |---|---|
-| `fbsdk-rt/benches/pipeline.rs` `encode/*` / `decode/*` | 单帧编解码微基准：请求编码（写线程）、回报解码全路径（frame 定界 → `Frame::decode` → 业务解码，IO 线程） |
-| `fbsdk-rt/benches/pipeline.rs` `e2e/*` | 真实 socket + IO/写/回调三线程：`order_roundtrip` 下单回路时延（提交→线上→解码→序号跟踪→回调）、`report_flood` 回报持续接收吞吐 |
-| `fbsdk-ffi/benches/pod.rs` `pod/*` | FFI 边界 POD ↔ FB-SDK 消息转换（每条消息过桥开销） |
+| `cargo bench`（`fbsdk-rt/benches/pipeline.rs`） | `encode/*` / `decode/*` 单帧编解码微基准；`e2e/*` 真实 socket + 三线程的订单回路时延与回报持续吞吐（criterion） |
+| `./scripts/bench_java.sh`（`java/src/test/java/com/fbsdk/`） | Java JNI 桥：`reqOrderInsert` 下行、`orderRoundtrip` 回路、`reportFlood` 回报上行（JMH；参数透传，如 `./scripts/bench_java.sh -f 2`） |
+| `./scripts/bench_cpp.sh`（`fbsdk-ffi/examples/cpp_bench.cpp`） | C ABI 桥：同名三项基准 |
+
+Java/C++ 的 e2e 基准由 mock 柜台用「模板帧 + 补丁 seq」驱动真实回报回调路径：
+模板与 seq 偏移由 `cargo run -p fbsdk-ffi --example gen_report_fixture` 生成
+（fcp tag 升级后须重新生成并同步两处），两侧 setup 均做投喂自校验——模板过期
+即基准失败退出，不会静默测错数据。
 
 ## 版本
 
