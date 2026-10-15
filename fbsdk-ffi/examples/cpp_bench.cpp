@@ -23,7 +23,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -89,6 +91,8 @@ public:
         if (::bind(listener_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
             ::listen(listener_, 1) != 0) {
             std::perror("mock bind/listen");
+            ::close(listener_);
+            listener_ = -1;
             return -1;
         }
         socklen_t len = sizeof(addr);
@@ -99,6 +103,10 @@ public:
 
     void Stop() {
         if (thread_.joinable()) {
+            // 先 shutdown 再 close：Linux 上 close 不保证唤醒阻塞在 accept() 的
+            // 线程（macOS 会）；shutdown 对未 accept 的监听套接字返回 ENOTCONN，
+            // 无害。正常路径下服务线程已因对端断开自行退出，此处只是兜底。
+            ::shutdown(listener_, SHUT_RDWR);
             ::close(listener_);
             listener_ = -1;
             thread_.join();

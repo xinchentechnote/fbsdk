@@ -70,9 +70,11 @@ jobs:
       - name: C 头文件静态断言（C11）
         run: clang -std=c11 -fsyntax-only fbsdk-ffi/include/fb_sdk.h
 
+      # 用 c++ 而非 clang++：ubuntu 上即 g++，持续守住 fb_sdk.h 的 g++ 兼容
+      #（clang 会把 _Static_assert 等当扩展放行，掩盖问题）
       - name: C++ demo 编译（fb_sdk.h / fb_sdk.hpp + 链接 cdylib）
         run: |
-          clang++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_demo.cpp \
+          c++ -std=c++17 -Wall fbsdk-ffi/examples/cpp_demo.cpp \
               -Ifbsdk-ffi/include -L target/release -lfbsdk_ffi -o cpp_demo
 
       - name: C++ 基准编译
