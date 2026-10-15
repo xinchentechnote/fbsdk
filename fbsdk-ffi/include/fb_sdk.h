@@ -2,13 +2,21 @@
  * fb_sdk.h — FB-SDK C ABI 头文件
  *
  * 与 Rust fbsdk-ffi crate 的 #[repr(C)] POD 结构一一对应。
- * Rust 侧 tests/layout.rs 中的静态断言与此文件的 _Static_assert 互为对拍。
+ * Rust 侧 tests/layout.rs 中的静态断言与此文件的 FB_SDK_STATIC_ASSERT 互为对拍。
  */
 #ifndef FB_SDK_H
 #define FB_SDK_H
 
 #include <stdint.h>
 #include <stddef.h>
+
+/* 静态断言：C11 用 _Static_assert；C++ 用标准 static_assert
+ *（_Static_assert 非 C++ 关键字，g++ 直接报错，clang 当扩展放行不可依赖）。 */
+#ifdef __cplusplus
+#define FB_SDK_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define FB_SDK_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,9 +45,9 @@ typedef struct fb_sdk_config {
     uint16_t    heart_bt_int;   /* 建议心跳秒数（0 = 使用柜台协商值） */
     uint8_t     _pad[6];
 } fb_sdk_config_t;
-_Static_assert(sizeof(fb_sdk_config_t) == 32, "fb_sdk_config_t ABI");
-_Static_assert(offsetof(fb_sdk_config_t, last_report_seq) == 16, "fb_sdk_config_t ABI");
-_Static_assert(offsetof(fb_sdk_config_t, heart_bt_int) == 24, "fb_sdk_config_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_sdk_config_t) == 32, "fb_sdk_config_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_sdk_config_t, last_report_seq) == 16, "fb_sdk_config_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_sdk_config_t, heart_bt_int) == 24, "fb_sdk_config_t ABI");
 
 /* ---- POD 消息结构（与 Rust #[repr(C)] 一致）---- */
 
@@ -48,8 +56,8 @@ typedef struct fb_decimal {
     int8_t   scale;
     uint8_t  _pad[7];
 } fb_decimal_t;
-_Static_assert(sizeof(fb_decimal_t) == 16, "fb_decimal_t ABI");
-_Static_assert(offsetof(fb_decimal_t, scale) == 8, "fb_decimal_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_decimal_t) == 16, "fb_decimal_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_decimal_t, scale) == 8, "fb_decimal_t ABI");
 
 typedef struct fb_new_order {
     uint64_t      seq_num;      /* 请求通道序号（SDK 自动分配，填 0） */
@@ -65,10 +73,10 @@ typedef struct fb_new_order {
     uint8_t       time_in_force;
     uint8_t       _reserved[6];
 } fb_new_order_t;
-_Static_assert(sizeof(fb_new_order_t) == 64, "fb_new_order_t ABI");
-_Static_assert(offsetof(fb_new_order_t, price) == 24, "fb_new_order_t ABI");
-_Static_assert(offsetof(fb_new_order_t, security_id) == 40, "fb_new_order_t ABI");
-_Static_assert(offsetof(fb_new_order_t, market) == 48, "fb_new_order_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_new_order_t) == 64, "fb_new_order_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_new_order_t, price) == 24, "fb_new_order_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_new_order_t, security_id) == 40, "fb_new_order_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_new_order_t, market) == 48, "fb_new_order_t ABI");
 
 typedef struct fb_confirm {
     uint64_t seq_num;
@@ -86,7 +94,7 @@ typedef struct fb_confirm {
     uint32_t security_id;
     uint8_t  _pad[4];
 } fb_confirm_t;
-_Static_assert(sizeof(fb_confirm_t) == 64, "fb_confirm_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_confirm_t) == 64, "fb_confirm_t ABI");
 
 typedef struct fb_trade {
     uint64_t      seq_num;
@@ -103,8 +111,8 @@ typedef struct fb_trade {
     uint8_t       ord_status; /* 1=partial 2=filled */
     uint8_t       _pad[1];
 } fb_trade_t;
-_Static_assert(sizeof(fb_trade_t) == 80, "fb_trade_t ABI");
-_Static_assert(offsetof(fb_trade_t, last_px) == 56, "fb_trade_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_trade_t) == 80, "fb_trade_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_trade_t, last_px) == 56, "fb_trade_t ABI");
 
 typedef struct fb_cancel_reject {
     uint64_t seq_num;
@@ -117,7 +125,7 @@ typedef struct fb_cancel_reject {
     uint32_t security_id;
     uint8_t  _pad[4];
 } fb_cancel_reject_t;
-_Static_assert(sizeof(fb_cancel_reject_t) == 48, "fb_cancel_reject_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_cancel_reject_t) == 48, "fb_cancel_reject_t ABI");
 
 typedef struct fb_cancel {
     uint64_t seq_num;         /* 请求通道序号（SDK 自动分配，填 0） */
@@ -129,7 +137,7 @@ typedef struct fb_cancel {
     uint8_t  side;
     uint8_t  _pad[6];
 } fb_cancel_t;
-_Static_assert(sizeof(fb_cancel_t) == 40, "fb_cancel_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_cancel_t) == 40, "fb_cancel_t ABI");
 
 /* ---- 查询应答 POD ---- */
 
@@ -143,8 +151,8 @@ typedef struct fb_account_rsp {
     fb_decimal_t total_equity;
     char     currency[16];
 } fb_account_rsp_t;
-_Static_assert(sizeof(fb_account_rsp_t) == 80, "fb_account_rsp_t ABI");
-_Static_assert(offsetof(fb_account_rsp_t, available) == 16, "fb_account_rsp_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_account_rsp_t) == 80, "fb_account_rsp_t ABI");
+FB_SDK_STATIC_ASSERT(offsetof(fb_account_rsp_t, available) == 16, "fb_account_rsp_t ABI");
 
 typedef struct fb_position_rsp {
     uint16_t session_status;
@@ -162,7 +170,7 @@ typedef struct fb_position_rsp {
     fb_decimal_t pnl;
     uint8_t  _pad[4];
 } fb_position_rsp_t;
-_Static_assert(sizeof(fb_position_rsp_t) == 112, "fb_position_rsp_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_position_rsp_t) == 112, "fb_position_rsp_t ABI");
 
 typedef struct fb_order_qry_rsp {
     uint16_t session_status;
@@ -178,7 +186,7 @@ typedef struct fb_order_qry_rsp {
     int64_t  leaves_qty;
     int64_t  transact_time;
 } fb_order_qry_rsp_t;
-_Static_assert(sizeof(fb_order_qry_rsp_t) == 72, "fb_order_qry_rsp_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_order_qry_rsp_t) == 72, "fb_order_qry_rsp_t ABI");
 
 typedef struct fb_trade_qry_rsp {
     uint16_t session_status;
@@ -193,7 +201,7 @@ typedef struct fb_trade_qry_rsp {
     int64_t  last_qty;
     int64_t  transact_time;
 } fb_trade_qry_rsp_t;
-_Static_assert(sizeof(fb_trade_qry_rsp_t) == 64, "fb_trade_qry_rsp_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_trade_qry_rsp_t) == 64, "fb_trade_qry_rsp_t ABI");
 
 /* ---- 回调表 ---- */
 typedef struct fb_sdk_spi {
@@ -208,7 +216,7 @@ typedef struct fb_sdk_spi {
     void (*on_query_order_rsp)(void *user_data, const fb_order_qry_rsp_t *rsp);
     void (*on_query_trade_rsp)(void *user_data, const fb_trade_qry_rsp_t *rsp);
 } fb_sdk_spi_t;
-_Static_assert(sizeof(fb_sdk_spi_t) == 80, "fb_sdk_spi_t ABI");
+FB_SDK_STATIC_ASSERT(sizeof(fb_sdk_spi_t) == 80, "fb_sdk_spi_t ABI");
 
 /* ---- API ---- */
 uint32_t fb_sdk_abi_version(void);

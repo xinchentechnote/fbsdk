@@ -5,7 +5,7 @@
 
 use fbsdk_ffi::pod::*;
 
-/// 验证结构与字段大小/偏移——与 C 侧 `_Static_assert` 一一对应。
+/// 验证结构与字段大小/偏移——与 C 侧 `FB_SDK_STATIC_ASSERT` 一一对应。
 #[test]
 fn pod_layout_lock() {
     // fb_decimal_t

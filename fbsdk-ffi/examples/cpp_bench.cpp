@@ -1,9 +1,10 @@
 // C++ 接入层基准：请求提交 / 下单回路 / 回报洪泛（与 Rust fbsdk-rt、Java JMH 基准一一对应）。
 //
 // 编译运行（仓库根目录）：./scripts/bench_cpp.sh
-//   等价于：cargo build --release -p fbsdk-ffi
-//           c++ -std=c++17 -Wall -O2 fbsdk-ffi/examples/cpp_bench.cpp \
-//               -I fbsdk-ffi/include -L target/release -lfbsdk_ffi -o target/cpp_bench
+//   等价于：cargo build --release -p fbsdk-ffi 之后
+//   c++ -std=c++17 -Wall -O2 fbsdk-ffi/examples/cpp_bench.cpp
+//       -I fbsdk-ffi/include -L target/release -lfbsdk_ffi -o target/cpp_bench
+// （注意 // 注释行尾不能有反斜杠——行拼接发生在注释处理之前，会触发 -Wcomment）
 //
 // 回报模板帧 fixture 与 Java 侧共享同一来源（gen_report_fixture 生成）：
 // mock 柜台运行时补丁 seq 字节驱动真实回报回调路径；setup 自校验覆盖模板漂移
