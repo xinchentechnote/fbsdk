@@ -1,6 +1,6 @@
 # fbsdk — FB-SDK Trader SDK
 
-FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdylib）+ Java JNI 绑定。
+FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdylib）+ Java JNI 绑定 + Python 绑定。
 
 ## 成员
 
@@ -9,6 +9,7 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `fbsdk-rt` | Trader SDK 运行时：CTP-like Api/Spi，IO/写/回调三线程分离 |
 | `fbsdk-ffi` | C ABI cdylib：句柄 API + 回调表 + POD 消息直传；`jni` feature 将 JNI 符号并入同一 cdylib |
 | `java` | Java 绑定 Maven 工程：`FbTraderApi` / `TraderSpi`（JNI 桥） |
+| `python` | Python 绑定（ctypes，零依赖）：`FbTraderApi` / `TraderSpi`，见 [python/README.md](python/README.md) |
 
 ## 关键文件
 
@@ -20,6 +21,8 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `fbsdk-ffi/examples/gen_report_fixture.rs` | Java/C++ 基准共用的回报模板帧生成器（fcp tag 升级后重跑） |
 | `java/src/main/java/com/fbsdk/` | Java 绑定：`FbTraderApi` / `TraderSpi` |
 | `java/src/test/java/com/fbsdk/` | JMH 基准 + mock 柜台 |
+| `python/fbsdk/` | Python 绑定：ctypes 结构 + 回调跳板（`_ffi.py` 与 `fb_sdk.h` 对拍） |
+| `python/tests/mock_exchange.py` | Python mock 柜台（Java 基准 MockExchange 的移植） |
 
 ## 依赖与验证
 
@@ -34,6 +37,7 @@ SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连�
 
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
+./scripts/test_python.sh     # Python 绑定测试（布局对拍 + mock 柜台端到端）
 cargo build --release        # LTO profile，产出 cdylib
 cargo bench                  # Rust 管线基准（见下节）
 ./scripts/bench_java.sh      # Java 绑定基准（JMH；内部构建 jni cdylib）

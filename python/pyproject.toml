@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fbsdk"
+version = "0.3.0"
+description = "FB-SDK 柜台交易 SDK Python 绑定（ctypes FFI，CTP-like 风格）"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+# 纯 ctypes 绑定：零第三方依赖，动态库经 fbsdk._ffi 的查找规则加载
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools]
+packages = ["fbsdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
