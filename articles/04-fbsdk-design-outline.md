@@ -12,7 +12,7 @@
 - 抛出问题：总不能让每个策略都手拼 FlexBin 帧。策略开发者要的是 `reqOrderInsert()` 和一个回调接口。
 - 引出设计原点：国内程序化交易的事实标准是 CTP——开发者对 `ReqXxx` / `OnRtnXxx` 有肌肉记忆，接口长得像 CTP，迁移成本就近乎为零。
 - 本文回答四个「为什么」：为什么 CTP-like、为什么三线程、为什么要重连续传、为什么 C ABI 是唯一边界。
-- 【图 1】总体架构图：策略（C++ / Java / Rust）→ 接口面（fb_sdk.hpp RAII / JNI / Trader trait）→ C ABI（libfbsdk_ffi）→ Rust 内核 fbsdk-rt（三线程）→ FCP → 柜台。
+- 【图 1】总体架构图：策略（C++ / Java / Python / Rust）→ 接口面（fb_sdk.hpp RAII / JNI / ctypes / Trader trait）→ C ABI（libfbsdk_ffi）→ Rust 内核 fbsdk-rt（三线程）→ FCP → 柜台。
 
 ## 02 设计原点：CTP-like，而不是再造一套 API
 
@@ -53,7 +53,7 @@
 ## 05 跨语言边界：C ABI 是唯一稳定边界
 
 - 为什么边界不是 C++：C++ 无跨编译器稳定 ABI（名字修饰、异常、标准库布局都不可靠）。
-- 为什么 Java 不单独搞一套：JNI 本身就是 C ABI，统一走 C ABI 一份实现两处复用（第 05 篇会讲同一个 cdylib 怎么同时服务 C++ 和 Java）。
+- 为什么 Java 不单独搞一套：JNI 本身就是 C ABI，Python 的 ctypes 也直接加载 C 动态库——统一走 C ABI，一份实现三处复用（第 05 篇会讲同一个 cdylib 怎么同时服务 C++、Java 和 Python）。
 - 边界三件套：
   1. **句柄** `fb_sdk_handle`：不透明指针，Rust 侧 Box 裸指针化；
   2. **回调表** `fb_sdk_spi_t`：C 函数指针 + `user_data` 原样回传（CTP 同款手法）；函数指针用 Option 语义，不关心的回调填 NULL 即可；
@@ -62,13 +62,14 @@
 - 错误处理契约：错误码 int32 + `fb_sdk_last_error`（线程局部缓冲 + 明确的有效期约定），errno 风格任何语言都能消费。
 - panic 契约：所有导出函数 catch_unwind 全包裹，panic 绝不跨 FFI（跨了就是 UB），统一转 FB_ERR_PANIC。
 - 版本契约：`fb_sdk_abi_version()` 独立于 crate 版本的 semver，附真实演进史 v1→v2（加查询回调）→v3（加 config）——调用方可运行时探测。
-- 防漂移门禁：C 头文件 `FB_SDK_STATIC_ASSERT` 与 Rust 侧 `tests/layout.rs` 布局断言互为对拍，结构变更两侧不同步 CI 就红。
+- 防漂移门禁：C 头文件 `FB_SDK_STATIC_ASSERT`、Rust 侧 `tests/layout.rs`、Python 侧 `fbsdk._ffi` import 时断言三方互为对拍，结构变更任一侧不同步 CI 就红。
 - C++ 侧配套：header-only RAII 封装 `fb_sdk.hpp`（fbsdk namespace、CTP 同款大写驼峰方法名、值语义结构体），展示一段用法即止。
+- Python 侧作为「任何语言拿到头文件就能对接」的活验收：纯标准库 ctypes、零依赖零编译，`ctypes.Structure` / `CFUNCTYPE` 逐字段翻译头文件，加载同一个 cdylib。
 
 ## 06 结尾：契约已定，下一篇上代码
 
-- 四句话收束设计原则：CTP-like 降迁移成本 / 三线程隔离保会话活性 / 序号续传保回报一致 / C ABI 单一边界保跨语言。
-- 预告第 05 篇：Rust 内核与 JNI 桥的实现细节，三层基准量出跨语言桥的真实成本。
+- 四句话收束设计原则：CTP-like 降迁移成本 / 三线程隔离保会话活性 / 序号续传保回报一致 / C ABI 单一边界保跨语言（C++/Java/Python）。
+- 预告第 05 篇：Rust 内核、JNI 桥与 Python 桥的实现细节，四层基准量出跨语言桥的真实成本。
 - 附前三篇链接 + 仓库地址。
 
 ## 配图清单

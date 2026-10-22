@@ -98,6 +98,54 @@ jobs:
       - name: Python 绑定测试
         run: ./scripts/test_python.sh
 
+      # ---- 基准冒烟（quick 参数）：跑得通 + fixture 防漂移自校验；
+      # 共享 runner 噪声大，数字仅作当日参考，不用于跨运行对比 ----
+      - name: 基准冒烟 · Rust（criterion 快参数）
+        shell: bash
+        run: |
+          mkdir -p target/bench_smoke
+          # 显式点名 bench 目标：--workspace 会把参数一并转发给 libtest
+          # 单测目标（不认识 criterion 参数）
+          cargo bench --workspace --profile release --bench pipeline --bench pod -- \
+            --sample-size 10 --warm-up-time 0.5 --measurement-time 1 \
+            2>&1 | tr '\r' '\n' | tee target/bench_smoke/rust.txt
+
+      - name: 基准冒烟 · C++
+        shell: bash
+        run: |
+          mkdir -p target/bench_smoke
+          ./scripts/bench_cpp.sh 2>&1 | tee target/bench_smoke/cpp.txt
+
+      - name: 基准冒烟 · Java（JMH 快参数）
+        shell: bash
+        run: |
+          mkdir -p target/bench_smoke
+          ./scripts/bench_java.sh "req|Roundtrip|Flood" -f 1 -wi 1 -i 2 -r 1 -w 1 \
+            2>&1 | tr '\r' '\n' | tee target/bench_smoke/java.txt
+
+      - name: 基准冒烟 · Python
+        shell: bash
+        run: |
+          mkdir -p target/bench_smoke
+          ./scripts/bench_python.sh 2>&1 | tee target/bench_smoke/python.txt
+
+      - name: 基准数字写入运行摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 基准冒烟（quick 参数；共享 runner 噪声大，数字仅作当日参考）"
+            for f in target/bench_smoke/*.txt; do
+              [ -e "$f" ] || continue
+              echo
+              echo "**${f##*/}**"
+              echo
+              echo '```text'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: C++ 接入产物打包
         run: ./scripts/build_cpp.sh
 

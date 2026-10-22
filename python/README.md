@@ -118,3 +118,21 @@ python3 -m venv .venv && .venv/bin/pip install pytest
 mock 柜台（移植自 Java 基准同名设施：模板帧 + 补丁 seq，模板由
 `cargo run -p fbsdk-ffi --example gen_report_fixture` 生成），
 覆盖连接、下单回路、断连回调、错误码映射与生命周期。
+
+## 基准
+
+```sh
+./scripts/bench_python.sh              # 全部（内部先构建 cdylib）
+./scripts/bench_python.sh req|flood    # 按名过滤（正则）
+```
+
+与 Rust / C++ / Java 基准同名三项对应（批量 128/样本、9 样本、300ms 预热、
+计数桩不拆字段），差值即 ctypes 绑定层附加成本：
+
+* `req_order_insert`：mock 只吞字节，测下行提交路径；
+* `order_roundtrip`：一笔下单换来一条确认，测完整回路时延；
+* `report_flood`：mock 满速推送，测接收路径持续吞吐（固定窗旁观采样）。
+
+Python 侧实现注意（详见 `benches/bench_binding.py` 模块注释）：等待循环必须
+**低频轮询让出 GIL**——高频（`sleep(0)` 级）轮询的等待者会抢走 GIL、把被测
+管线拖慢一个数量级；flood 采样窗内等待者只醒十几次，对被测管线干扰可忽略。

@@ -23,6 +23,7 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `java/src/test/java/com/fbsdk/` | JMH 基准 + mock 柜台 |
 | `python/fbsdk/` | Python 绑定：ctypes 结构 + 回调跳板（`_ffi.py` 与 `fb_sdk.h` 对拍） |
 | `python/tests/mock_exchange.py` | Python mock 柜台（Java 基准 MockExchange 的移植） |
+| `python/benches/bench_binding.py` | Python 绑定层基准（与 Java/C++ 三项一一对应） |
 
 ## 依赖与验证
 
@@ -42,23 +43,29 @@ cargo build --release        # LTO profile，产出 cdylib
 cargo bench                  # Rust 管线基准（见下节）
 ./scripts/bench_java.sh      # Java 绑定基准（JMH；内部构建 jni cdylib）
 ./scripts/bench_cpp.sh       # C++ 接入层基准
+./scripts/bench_python.sh    # Python 绑定基准（同名三项；标准库直跑无需 venv）
 ./scripts/build_cpp.sh       # C/C++ 接入产物打包：include + cdylib + demo → dist/
 ```
 
 ## 基准
 
-三层基准测同一套管线，差值即各语言绑定层（C ABI / JNI）的附加成本：
+四层基准测同一套管线，差值即各语言绑定层（Rust 直连 / C ABI / JNI / ctypes）的附加成本：
 
 | 基准 | 覆盖 |
 |---|---|
 | `cargo bench`（`fbsdk-rt/benches/pipeline.rs`） | `encode/*` / `decode/*` 单帧编解码微基准；`e2e/*` 真实 socket + 三线程的订单回路时延与回报持续吞吐（criterion） |
-| `./scripts/bench_java.sh`（`java/src/test/java/com/fbsdk/`） | Java JNI 桥：`reqOrderInsert` 下行、`orderRoundtrip` 回路、`reportFlood` 回报上行（JMH；参数透传，如 `./scripts/bench_java.sh -f 2`） |
-| `./scripts/bench_cpp.sh`（`fbsdk-ffi/examples/cpp_bench.cpp`） | C ABI 桥：同名三项基准 |
+| `./scripts/bench_cpp.sh`（`fbsdk-ffi/examples/cpp_bench.cpp`） | C ABI 桥：`req_order_insert` 下行、`order_roundtrip` 回路、`report_flood` 回报上行 |
+| `./scripts/bench_java.sh`（`java/src/test/java/com/fbsdk/`） | Java JNI 桥：同名三项基准（JMH；参数透传，如 `./scripts/bench_java.sh -f 2`） |
+| `./scripts/bench_python.sh`（`python/benches/bench_binding.py`） | Python ctypes 桥：同名三项基准（arg 透传名称过滤，如 `./scripts/bench_python.sh flood`） |
 
 Java/C++ 的 e2e 基准由 mock 柜台用「模板帧 + 补丁 seq」驱动真实回报回调路径：
 模板与 seq 偏移由 `cargo run -p fbsdk-ffi --example gen_report_fixture` 生成
 （fcp tag 升级后须重新生成并同步两处），两侧 setup 均做投喂自校验——模板过期
 即基准失败退出，不会静默测错数据。
+
+CI 亦以 quick 参数跑四层基准冒烟（`cargo bench` 限 sample/time、JMH 限迭代数）：
+目的在「跑得通 + fixture 防漂移」而非记录数字——共享 runner 噪声大，
+绝对值仅作当日参考，结果随运行写入 workflow summary。
 
 ## 版本
 
