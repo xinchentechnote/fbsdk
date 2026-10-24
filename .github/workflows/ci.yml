@@ -149,8 +149,14 @@ jobs:
       - name: C++ 接入产物打包
         run: ./scripts/build_cpp.sh
 
+      # 产物只是取用便利而非门禁：账户级 Actions 存储配额超限后上传会被拒
+      # （Failed to CreateArtifact: storage quota），continue-on-error 保证
+      # 不拖红 CI。只 main 推送上传 + 7 天保留，控制配额占用。
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        continue-on-error: true
         with:
           name: fbsdk-cpp-${{ matrix.os }}
           path: dist/*.tar.gz
           if-no-files-found: error
+          retention-days: 7
