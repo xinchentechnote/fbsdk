@@ -1,6 +1,6 @@
 # fbsdk — FB-SDK Trader SDK
 
-FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdylib）+ Java JNI 绑定 + Python 绑定。
+FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdylib）+ Java JNI 绑定 + Python 绑定 + Go 绑定（cgo）。
 
 ## 成员
 
@@ -10,6 +10,7 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `fbsdk-ffi` | C ABI cdylib：句柄 API + 回调表 + POD 消息直传；`jni` feature 将 JNI 符号并入同一 cdylib |
 | `java` | Java 绑定 Maven 工程：`FbTraderApi` / `TraderSpi`（JNI 桥） |
 | `python` | Python 绑定（ctypes，零依赖）：`FbTraderApi` / `TraderSpi`，见 [python/README.md](python/README.md) |
+| `go` | Go 绑定（cgo，零第三方依赖）：`TraderApi` / `Spi`，见 [go/README.md](go/README.md) |
 
 ## 关键文件
 
@@ -23,6 +24,8 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `java/src/test/java/com/fbsdk/` | JMH 基准 + mock 柜台 |
 | `python/fbsdk/` | Python 绑定：ctypes 结构 + 回调跳板（`_ffi.py` 与 `fb_sdk.h` 对拍） |
 | `python/tests/mock_exchange.py` | Python mock 柜台（Java 基准 MockExchange 的移植） |
+| `go/fbsdk/` | Go 绑定：cgo 桥（回调表 + POD 转换）+ `TraderApi` / `Spi` |
+| `go/mockexchange/` | Go mock 柜台（FCP 极简服务端，绑定回环测试用） |
 | `python/benches/bench_binding.py` | Python 绑定层基准（与 Java/C++ 三项一一对应） |
 
 ## 依赖与验证
@@ -39,6 +42,7 @@ SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连�
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 ./scripts/test_python.sh     # Python 绑定测试（布局对拍 + mock 柜台端到端）
+cd go && make test           # Go 绑定测试（构建 cdylib + 回环全链路，-race）
 cargo build --release        # LTO profile，产出 cdylib
 cargo bench                  # Rust 管线基准（见下节）
 ./scripts/bench_java.sh      # Java 绑定基准（JMH；内部构建 jni cdylib）
