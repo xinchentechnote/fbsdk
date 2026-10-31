@@ -13,9 +13,10 @@ make test        # cargo build -p fbsdk-ffi --release → go test -race ./...
 make build       # 同上，go build ./...
 ```
 
-动态库查找：`fbsdk/ffi.go` 的 `#cgo LDFLAGS` 已注入 `-L`/`-rpath`（指向
-`<repo>/target/release`），`make` 产物可直接运行；脱离仓库运行时把
-`libfbsdk_ffi.dylib/.so` 放进系统库路径或随包分发。
+链接库路径：模块缓存内不含 Rust 产物，使用方须提供 cdylib 位置——
+`CGO_LDFLAGS="-L<cdylib 目录>" go build ...`（仓库内 `make test` 已自动注入）；
+运行期按链接时记录的 install name 加载（cargo 产物为绝对路径，原地可用），
+随包分发时把 `libfbsdk_ffi.dylib/.so` 一并交付或改用 `install -m` 固定目录。
 
 ## 用法
 
