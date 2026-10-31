@@ -1,11 +1,12 @@
 # FB-SDK Go 绑定构建与验证（Rust 核心 + cgo）
 #
 # 前置：仓库根工具链（cargo）。`make test` 先构建 cdylib 再跑 Go 测试。
-# 动态库查找：ffi.go 的 #cgo LDFLAGS 注入 -L 与 -rpath（指向 <repo>/target/release），
-# 无需外部环境变量。
-ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))/..
+# 链接库路径经环境 CGO_LDFLAGS 注入（-L <repo>/target/release；abspath 展开，
+# 无 ".." 分量——macOS 新链接器对含 ".." 的 -L 搜索路径存在兼容性问题）。
+ROOT := $(abspath $(CURDIR)/..)
 
 export CGO_ENABLED = 1
+export CGO_LDFLAGS = -L$(ROOT)/target/release
 
 .PHONY: build-lib test build
 

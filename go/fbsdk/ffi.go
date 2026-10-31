@@ -1,9 +1,10 @@
 package fbsdk
 
 /*
-#cgo LDFLAGS: -L${SRCDIR}/../../target/release -lfbsdk_ffi
-#cgo darwin LDFLAGS: -Wl,-rpath,${SRCDIR}/../../target/release
-#cgo linux LDFLAGS: -Wl,-rpath,${SRCDIR}/../../target/release
+// 库路径由使用方经环境提供（模块缓存内不含 Rust 产物）：
+//   CGO_LDFLAGS="-L<fbsdk-ffi cdylib 所在目录>"
+// 仓库内开发用 make test（已自动注入）。
+#cgo LDFLAGS: -lfbsdk_ffi
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
