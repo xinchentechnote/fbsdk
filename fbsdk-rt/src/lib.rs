@@ -2,7 +2,7 @@
 //!
 //! FB-SDK Trader SDK 运行时（CTP-like）。
 //!
-//! * **Api/Spi 分离**：`FbTraderApi`（线程安全请求接口）+ `TraderSpi`（用户回调 trait）
+//! * **Api/Spi 分离**：`FbTraderApi`（请求与生命周期接口）+ `TraderSpi`（用户回调 trait）
 //! * **IO/回调线程隔离**：IO 线程只做网络读写，回调线程只做 Spi 分发
 //! * 生命周期：`create → register_spi → init(addr, config) →（交易）→ join（主动停止）`
 //! * **断线自动重连**：指数退避（1s→30s 封顶），重连携带续传序号；
@@ -55,7 +55,7 @@ pub struct SdkConfig {
     pub last_report_seq: u64,
 }
 
-/// 请求消息（任意线程 → IO 线程）。
+/// 请求消息（调用侧 → IO 线程）。
 enum Req {
     Order(NewOrderSingle),
     Cancel(OrderCancel),
@@ -79,8 +79,12 @@ enum Evt {
     QueryTradeRsp(QueryTradeRspOwned),
 }
 
-/// FB-SDK Trader API（CTP-like，线程安全）。
+/// FB-SDK Trader API（CTP-like）。
+///
+/// 请求路径内部使用线程安全的 channel/原子序号，但本类型还拥有 SPI 与可变生命周期状态，
+/// 不承诺 `Sync`；跨线程共享同一实例时须由调用方加锁。
 pub struct FbTraderApi {
+    started: bool,
     req_tx: Option<std::sync::mpsc::Sender<Req>>,
     shutdown: Arc<AtomicBool>,
     io: Option<std::thread::JoinHandle<()>>,
@@ -94,6 +98,7 @@ impl FbTraderApi {
     /// 创建 API 实例。
     pub fn create() -> Self {
         FbTraderApi {
+            started: false,
             req_tx: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             io: None,
@@ -109,9 +114,14 @@ impl FbTraderApi {
         self.spi = Some(Box::new(spi));
     }
 
-    /// 是否已 init（join/drop 之后为 false，可重新 register + init）。
+    /// 是否已 init（join 之后为 false；实例为一次性，重新建会话须创建新实例）。
     pub fn is_initialized(&self) -> bool {
         self.req_tx.is_some()
+    }
+
+    /// 是否已经启动过。SDK 实例为一次性；成功启动或进入线程创建阶段后即返回 `true`。
+    pub fn has_started(&self) -> bool {
+        self.started
     }
 
     /// 启动（连接 → 登录 → 交易循环）。**立即返回**，不阻塞；
@@ -120,8 +130,8 @@ impl FbTraderApi {
     /// 断线后自动重连（指数退避），重连 Logon 携带已连续应用的回报序号续传；
     /// 断线期间积压的请求会在重连时丢弃（可能未被柜台收到，须由调用方重发）。
     pub fn init(&mut self, addr: &str, config: SdkConfig) -> Result<(), String> {
-        if self.is_initialized() {
-            return Err("已初始化，禁止重复 init".into());
+        if self.started {
+            return Err("实例已启动过；重新建会话须创建新实例".into());
         }
         if config.client_id.is_empty() {
             return Err("client_id 不能为空".into());
@@ -140,6 +150,9 @@ impl FbTraderApi {
         };
         // 当前连接（None = 断线/重连中）：读线程放入，写线程取用
         let conn: Conn = Arc::new(Mutex::new(None));
+        // 从这里开始实例即被消费。即使极少见的线程创建失败，也不能安全复用已被
+        // 部分移动的 SPI/通道状态；调用方应创建新实例。
+        self.started = true;
 
         let writer = std::thread::Builder::new()
             .name("fbsdk-io-writer".to_string())
@@ -149,23 +162,41 @@ impl FbTraderApi {
                 move || writer_loop(req_rx, conn, shutdown, hb_secs)
             })
             .map_err(|e| e.to_string())?;
-        let io = std::thread::Builder::new()
+        let io = match std::thread::Builder::new()
             .name("fbsdk-io".to_string())
             .spawn({
                 let conn = Arc::clone(&conn);
                 let shutdown = Arc::clone(&shutdown);
                 move || io_loop(addr, config, hb_secs, conn, evt_tx, &shutdown)
             })
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(io) => io,
+            Err(e) => {
+                self.shutdown.store(true, Ordering::Release);
+                drop(req_tx);
+                let _ = writer.join();
+                return Err(e.to_string());
+            }
+        };
+
+        let cb_shutdown = Arc::clone(&self.shutdown);
+        let cb = match std::thread::Builder::new()
+            .name("fbsdk-cb".to_string())
+            .spawn(move || cb_loop(spi, evt_rx, cb_shutdown))
+        {
+            Ok(cb) => cb,
+            Err(e) => {
+                self.shutdown.store(true, Ordering::Release);
+                drop(req_tx);
+                let _ = io.join();
+                let _ = writer.join();
+                return Err(e.to_string());
+            }
+        };
 
         self.io = Some(io);
         self.writer = Some(writer);
-        self.cb = Some(
-            std::thread::Builder::new()
-                .name("fbsdk-cb".to_string())
-                .spawn(move || cb_loop(spi, evt_rx))
-                .map_err(|e| e.to_string())?,
-        );
+        self.cb = Some(cb);
         self.req_tx = Some(req_tx);
         Ok(())
     }
@@ -176,8 +207,10 @@ impl FbTraderApi {
     /// 手段（CTP Join 同名不同义：此处为主动停止）。不可在 SPI 回调线程上
     /// 调用——会 join 回调线程自身而死锁。
     pub fn join(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.req_tx = None;
+        if !self.started {
+            return;
+        }
+        self.request_shutdown();
         if let Some(t) = self.io.take() {
             let _ = t.join();
         }
@@ -187,6 +220,23 @@ impl FbTraderApi {
         if let Some(t) = self.cb.take() {
             let _ = t.join();
         }
+    }
+
+    /// 请求内部线程停止但不等待。主要供 FFI 在回调线程发起销毁时交给后台回收器。
+    pub fn request_shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.req_tx = None;
+    }
+
+    /// 当前调用线程是否为本实例的 SPI 回调线程。
+    pub fn is_callback_thread(&self) -> bool {
+        self.callback_thread_id()
+            .is_some_and(|id| id == std::thread::current().id())
+    }
+
+    /// SPI 回调线程 ID；尚未成功创建回调线程时返回 `None`。
+    pub fn callback_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.cb.as_ref().map(|t| t.thread().id())
     }
 
     /// 下单。`seq_num` 由 SDK 自动分配（传入值被覆盖）；`cl_ord_id` 为调用方
@@ -256,8 +306,7 @@ impl Drop for FbTraderApi {
     fn drop(&mut self) {
         // 触发关停但不 join：可能正在回调线程上被 drop，join 自身会死锁；
         // 各线程在 shutdown 置位/请求通道关闭后随即自行退出。
-        self.shutdown.store(true, Ordering::Release);
-        self.req_tx = None;
+        self.request_shutdown();
     }
 }
 
@@ -723,8 +772,20 @@ fn send_report_sync(from: u64, stream: &mut TcpStream) {
 
 // ---------------------------------------------------------------- 回调线程
 
-fn cb_loop(mut spi: Box<dyn TraderSpi>, evt_rx: std::sync::mpsc::Receiver<Evt>) {
-    while let Ok(evt) = evt_rx.recv() {
+fn cb_loop(
+    mut spi: Box<dyn TraderSpi>,
+    evt_rx: std::sync::mpsc::Receiver<Evt>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let evt = match evt_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(evt) => evt,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         match evt {
             Evt::Connected => spi.on_front_connected(),
             Evt::Disconnected(r) => spi.on_disconnected(&r),
@@ -744,6 +805,16 @@ mod tests {
     use super::*;
     use fcp_proto::business::order_confirm::OrderConfirm;
 
+    struct NoopSpi;
+
+    impl TraderSpi for NoopSpi {
+        fn on_front_connected(&mut self) {}
+        fn on_disconnected(&mut self, _reason: &str) {}
+        fn on_order_confirm(&mut self, _confirm: &OrderConfirm) {}
+        fn on_trade(&mut self, _trade: &Trade) {}
+        fn on_cancel_reject(&mut self, _reject: &CancelReject) {}
+    }
+
     fn evt() -> Evt {
         Evt::OrderConfirm(OrderConfirm::default())
     }
@@ -760,6 +831,32 @@ mod tests {
         let (out, sync) = t.feed(1, evt());
         assert!(out.is_empty());
         assert_eq!(sync, None);
+    }
+
+    #[test]
+    fn api_cannot_be_reinitialized_after_join() {
+        let mut api = FbTraderApi::create();
+        api.register_spi(NoopSpi);
+        api.init(
+            "127.0.0.1:1",
+            SdkConfig {
+                client_id: "one-shot".into(),
+                ..SdkConfig::default()
+            },
+        )
+        .unwrap();
+        api.join();
+        api.register_spi(NoopSpi);
+        let error = api
+            .init(
+                "127.0.0.1:1",
+                SdkConfig {
+                    client_id: "one-shot-again".into(),
+                    ..SdkConfig::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("新实例"), "unexpected error: {error}");
     }
 
     #[test]

@@ -94,6 +94,17 @@ impl JniSpi {
             }
             if let Ok(mut env) = self.vm.attach_current_thread() {
                 f(&mut env);
+                match env.exception_check() {
+                    Ok(true) => {
+                        log::error!("fbsdk-jni: Java TraderSpi callback threw an exception");
+                        // 保留 JVM 的异常类型/堆栈诊断，同时保证附加线程不会带着
+                        // pending exception 进入下一次回调。
+                        let _ = env.exception_describe();
+                        let _ = env.exception_clear();
+                    }
+                    Ok(false) => {}
+                    Err(e) => log::error!("fbsdk-jni: failed to inspect callback exception: {e}"),
+                }
             }
         });
     }

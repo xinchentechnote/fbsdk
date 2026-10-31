@@ -65,6 +65,11 @@ func main() {
 * **查询应答**：可能多条，`IsLast` 标记本批结束。
 * 生命周期：`Create → RegisterSpi → Init →（交易）→ Join/Close`（Close 幂等，
   释放 Rust 实例与回调槽位；不可在 Spi 回调内调用）。
+* **并发边界**：`TraderApi` 会协调同一实例的 `Init` / `Req*` / `Join` / `Close`；
+  `Close` 阻止新调用，Rust 句柄注册表保证已进入 C ABI 的调用安全结束。
+* **回调异常**：cgo 跳板统一 `recover` 用户回调 panic 并记录日志，不让 panic 越过边界。
+* **ABI 对拍**：cgo 直接包含权威 `fb_sdk.h`，构建时执行其中的 size/offset 静态断言；
+  运行时要求 `ABIVersion() == 3`，不会放过未来不兼容版本。
 
 ## 测试
 
@@ -74,6 +79,8 @@ func main() {
 | `TestLoopbackOrderFlow` | `mockexchange` 柜台桩回环：登录 → 下单 → 受理确认 + 成交 → 撤单拒绝，逐字段断言 |
 | `TestFramesMatchGolden`（mockexchange） | 桩的回包帧与 Rust fcp-proto 生成的**黄金帧逐字节对拍**（防协议漂移） |
 | `TestLiveAgainstCounter` | **真 counter-app 全链路验收**（受理确认 / 撤单拒绝 0x0020 / 资金查询），需对端运行 |
+
+`make test` 会启用 Go race detector，并由仓库 CI 在 `go/**` 或桥层变化时执行。
 
 真柜台验收运行方式（fcounter 仓构建 counter-app 后）：
 
@@ -88,4 +95,5 @@ FBSDK_COUNTER_ADDR=127.0.0.1:9100 make test
 * `fb_sdk_last_error`（线程局部缓冲）在 goroutine 迁移下不可靠，Go 侧未暴露——
   错误直接以错误码映射为 `error`。
 * `mockexchange` 为回环测试桩：仅覆盖 Logon/受理+成交/撤单拒绝最小消息面，
-  不用于全链路验收（真柜台验收见 `TestLiveAgainstCounter`；完整自动化编排见 gt-auto）。
+  不用于全链路验收（真柜台验收见 `TestLiveAgainstCounter`；完整自动化编排见
+  [fc-e2e](https://github.com/xinchentechnote/fc-e2e)）。

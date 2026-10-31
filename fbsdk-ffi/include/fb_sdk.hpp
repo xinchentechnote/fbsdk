@@ -10,14 +10,17 @@
 //   api->Join();
 //   api->Release();
 //
-// 线程契约（与 CTP 一致）：Spi 回调在 SDK 专用回调线程触发；
-// Req* 可从任意线程调用（入队即返回）。
+// 线程契约：Spi 回调在 SDK 专用回调线程触发；当前同一 FbTraderApi 实例的
+// C ABI 会协调同一句柄上的并发调用；C++ 对象自身的 Release/delete 仍须与成员调用串行化。
+// TraderSpi 抛出的异常会在回调跳板捕获并写入 stderr，不会越过 C/Rust ABI。
 
 #pragma once
 #include "fb_sdk.h"
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <new>
 
 namespace fbsdk {
@@ -97,7 +100,7 @@ public:
         return api;
     }
 
-    /// 销毁实例（CTP 同款）。
+    /// 销毁实例（CTP 同款）。Release 会停机并等待内部线程退出。
     void Release() {
         if (handle_) {
             fb_sdk_destroy(handle_);
@@ -178,42 +181,71 @@ private:
     FbTraderApi(const FbTraderApi&) = delete;
     FbTraderApi& operator=(const FbTraderApi&) = delete;
 
-    // ---- C 回调跳板（user_data = this）----
-    static void tramp_connected(void* ud) {
-        auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnFrontConnected();
+    template <typename F>
+    static void invoke_callback(const char* name, F&& callback) noexcept {
+        try {
+            callback();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "fbsdk: %s callback threw: %s\n", name, e.what());
+        } catch (...) {
+            std::fprintf(stderr, "fbsdk: %s callback threw an unknown exception\n", name);
+        }
     }
-    static void tramp_disconnected(void* ud, const char* reason) {
+
+    // ---- C 回调跳板（user_data = this；异常不得越过 C ABI）----
+    static void tramp_connected(void* ud) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnFrontDisconnected(reason);
+        invoke_callback("OnFrontConnected", [self] {
+            if (self->spi_) self->spi_->OnFrontConnected();
+        });
     }
-    static void tramp_confirm(void* ud, const fb_confirm_t* c) {
+    static void tramp_disconnected(void* ud, const char* reason) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnOrderConfirm(*c);
+        invoke_callback("OnFrontDisconnected", [self, reason] {
+            if (self->spi_) self->spi_->OnFrontDisconnected(reason);
+        });
     }
-    static void tramp_trade(void* ud, const fb_trade_t* t) {
+    static void tramp_confirm(void* ud, const fb_confirm_t* c) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnTrade(*t);
+        invoke_callback("OnOrderConfirm", [self, c] {
+            if (self->spi_) self->spi_->OnOrderConfirm(*c);
+        });
     }
-    static void tramp_cancel_reject(void* ud, const fb_cancel_reject_t* r) {
+    static void tramp_trade(void* ud, const fb_trade_t* t) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnCancelReject(*r);
+        invoke_callback("OnTrade", [self, t] {
+            if (self->spi_) self->spi_->OnTrade(*t);
+        });
     }
-    static void tramp_qry_account(void* ud, const fb_account_rsp_t* r) {
+    static void tramp_cancel_reject(void* ud, const fb_cancel_reject_t* r) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnQueryAccountRsp(*r, r->is_last != 0);
+        invoke_callback("OnCancelReject", [self, r] {
+            if (self->spi_) self->spi_->OnCancelReject(*r);
+        });
     }
-    static void tramp_qry_position(void* ud, const fb_position_rsp_t* r) {
+    static void tramp_qry_account(void* ud, const fb_account_rsp_t* r) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnQueryPositionRsp(*r, r->is_last != 0);
+        invoke_callback("OnQueryAccountRsp", [self, r] {
+            if (self->spi_) self->spi_->OnQueryAccountRsp(*r, r->is_last != 0);
+        });
     }
-    static void tramp_qry_order(void* ud, const fb_order_qry_rsp_t* r) {
+    static void tramp_qry_position(void* ud, const fb_position_rsp_t* r) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnQueryOrderRsp(*r, r->is_last != 0);
+        invoke_callback("OnQueryPositionRsp", [self, r] {
+            if (self->spi_) self->spi_->OnQueryPositionRsp(*r, r->is_last != 0);
+        });
     }
-    static void tramp_qry_trade(void* ud, const fb_trade_qry_rsp_t* r) {
+    static void tramp_qry_order(void* ud, const fb_order_qry_rsp_t* r) noexcept {
         auto* self = static_cast<FbTraderApi*>(ud);
-        if (self->spi_) self->spi_->OnQueryTradeRsp(*r, r->is_last != 0);
+        invoke_callback("OnQueryOrderRsp", [self, r] {
+            if (self->spi_) self->spi_->OnQueryOrderRsp(*r, r->is_last != 0);
+        });
+    }
+    static void tramp_qry_trade(void* ud, const fb_trade_qry_rsp_t* r) noexcept {
+        auto* self = static_cast<FbTraderApi*>(ud);
+        invoke_callback("OnQueryTradeRsp", [self, r] {
+            if (self->spi_) self->spi_->OnQueryTradeRsp(*r, r->is_last != 0);
+        });
     }
 
     fb_sdk_handle handle_ = nullptr;

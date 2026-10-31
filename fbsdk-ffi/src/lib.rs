@@ -18,9 +18,12 @@ pub mod pod;
 pub mod jni;
 
 use fbsdk_rt::{FbTraderApi, TraderSpi};
+use std::collections::HashMap;
 use std::ffi::c_char;
 use std::ffi::CStr;
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 /// ABI 版号（C ABI 独立 semver，与 crate 版本无关）。
 ///
@@ -99,9 +102,110 @@ pub struct fb_sdk_spi_t {
 /// 内部包装（拥有 FbTraderApi + SPI 函数指针）。
 struct SdkInner {
     api: Option<FbTraderApi>,
-    spi_c: Option<fb_sdk_spi_t>,
+    joining: bool,
+    callback_thread: Option<std::thread::ThreadId>,
     /// 最近一次失败的错误描述（`fb_sdk_last_error` 读取）
     last_error: String,
+}
+
+struct SdkState {
+    inner: Mutex<SdkInner>,
+    idle: Condvar,
+}
+
+type SharedSdk = Arc<SdkState>;
+
+// C 句柄是永不复用的非零整数令牌，而不是可被外部并发解引用的 Rust 指针。
+// 注册表负责令牌 → Arc 映射；destroy 先摘除映射，之后新调用只能得到无效句柄，
+// 已经开始的调用则靠 Arc 保活到返回。
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+static HANDLES: OnceLock<Mutex<HashMap<usize, SharedSdk>>> = OnceLock::new();
+
+fn handles() -> &'static Mutex<HashMap<usize, SharedSdk>> {
+    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn new_handle() -> fb_sdk_handle {
+    let Ok(id) = NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        id.checked_add(1)
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let shared = Arc::new(SdkState {
+        inner: Mutex::new(SdkInner {
+            api: Some(FbTraderApi::create()),
+            joining: false,
+            callback_thread: None,
+            last_error: String::new(),
+        }),
+        idle: Condvar::new(),
+    });
+    lock_recover(handles()).insert(id, shared);
+    id as fb_sdk_handle
+}
+
+fn get_handle(h: fb_sdk_handle) -> Option<SharedSdk> {
+    let id = h as usize;
+    if id == 0 {
+        return None;
+    }
+    lock_recover(handles()).get(&id).cloned()
+}
+
+fn take_handle(h: fb_sdk_handle) -> Option<SharedSdk> {
+    let id = h as usize;
+    if id == 0 {
+        return None;
+    }
+    lock_recover(handles()).remove(&id)
+}
+
+fn lock_inner(shared: &SharedSdk) -> MutexGuard<'_, SdkInner> {
+    lock_recover(&shared.inner)
+}
+
+fn wait_while_joining<'a>(
+    shared: &'a SharedSdk,
+    mut inner: MutexGuard<'a, SdkInner>,
+) -> MutexGuard<'a, SdkInner> {
+    while inner.joining {
+        inner = shared
+            .idle
+            .wait(inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    inner
+}
+
+fn stop_api(mut api: FbTraderApi) {
+    if api.is_callback_thread() {
+        api.request_shutdown();
+        // 不能在回调线程 join 自身；把所有权交给短生命周期回收线程。shutdown
+        // 已先置位，当前回调返回后不会再分发新的回调。
+        let holder = Arc::new(Mutex::new(Some(api)));
+        let worker = Arc::clone(&holder);
+        if let Err(e) = std::thread::Builder::new()
+            .name("fbsdk-reaper".to_string())
+            .spawn(move || {
+                if let Some(mut api) = lock_recover(&worker).take() {
+                    api.join();
+                }
+            })
+        {
+            log::error!("fbsdk-ffi: failed to spawn reaper: {e}");
+            // 线程创建失败时宁可泄漏已经发出 shutdown 的实例，也不能提前释放仍可能
+            // 被当前回调栈使用的跨语言上下文。
+            std::mem::forget(holder);
+        }
+    } else {
+        api.join();
+    }
 }
 
 // ---------------------------------------------------------------- SPI 桥（C 回调表 → Rust trait）
@@ -180,28 +284,28 @@ pub extern "C" fn fb_sdk_abi_version() -> u32 {
 /// 创建 SDK 实例。返回句柄；NULL 表示失败。
 #[no_mangle]
 pub extern "C" fn fb_sdk_create() -> fb_sdk_handle {
-    catch_unwind(
-        || {
-            let inner = Box::new(SdkInner {
-                api: Some(FbTraderApi::create()),
-                spi_c: None,
-                last_error: String::new(),
-            });
-            Box::into_raw(inner) as fb_sdk_handle
-        },
-        std::ptr::null_mut(),
-    )
+    catch_unwind(new_handle, std::ptr::null_mut())
 }
 
-/// 销毁 SDK 实例。
+/// 销毁 SDK 实例。函数会请求停机并等待内部线程退出；从回调线程调用时由
+/// 后台回收线程完成等待，当前回调返回后不再触发新回调。
 #[no_mangle]
 pub extern "C" fn fb_sdk_destroy(h: fb_sdk_handle) {
-    if h.is_null() {
-        return;
-    }
     catch_unwind(
         || {
-            unsafe { drop(Box::from_raw(h as *mut SdkInner)) };
+            if let Some(shared) = take_handle(h) {
+                let inner = lock_inner(&shared);
+                if inner.joining && inner.callback_thread == Some(std::thread::current().id()) {
+                    // 另一线程已经在 join，并正等待当前回调返回；句柄已从注册表摘除，
+                    // 当前回调返回后 join 持有的 Arc 会完成最终回收。
+                    return;
+                }
+                let mut inner = wait_while_joining(&shared, inner);
+                if let Some(api) = inner.api.take() {
+                    drop(inner);
+                    stop_api(api);
+                }
+            }
         },
         (),
     );
@@ -218,15 +322,18 @@ pub extern "C" fn fb_sdk_init(
 ) -> c_int {
     catch_unwind(
         || -> c_int {
-            if h.is_null() || addr.is_null() || cfg.is_null() || spi.is_null() {
+            if addr.is_null() || cfg.is_null() || spi.is_null() {
                 return FB_ERR_NULL_HANDLE;
             }
-            let inner = unsafe { &mut *(h as *mut SdkInner) };
+            let Some(shared) = get_handle(h) else {
+                return FB_ERR_NULL_HANDLE;
+            };
+            let mut inner = lock_inner(&shared);
             let api = match inner.api.as_mut() {
                 Some(a) => a,
                 None => return FB_ERR_ALREADY_INIT,
             };
-            if api.is_initialized() {
+            if api.has_started() {
                 return FB_ERR_ALREADY_INIT;
             }
             let cfg_ref = unsafe { &*cfg };
@@ -253,9 +360,9 @@ pub extern "C" fn fb_sdk_init(
             };
             let spi_table = unsafe { std::ptr::read(spi) };
             let bridge = SpiBridge { c: spi_table };
-            inner.spi_c = Some(spi_table);
             api.register_spi(bridge);
             let r = api.init(&addr_str, config);
+            inner.callback_thread = api.callback_thread_id();
             match r {
                 Ok(()) => FB_OK,
                 Err(e) => {
@@ -273,12 +380,36 @@ pub extern "C" fn fb_sdk_init(
 pub extern "C" fn fb_sdk_join(h: fb_sdk_handle) {
     catch_unwind(
         || {
-            if h.is_null() {
-                return;
-            }
-            let inner = unsafe { &mut *(h as *mut SdkInner) };
-            if let Some(api) = inner.api.as_mut() {
+            if let Some(shared) = get_handle(h) {
+                let mut inner = lock_inner(&shared);
+                if inner.joining {
+                    if inner.callback_thread == Some(std::thread::current().id()) {
+                        log::error!(
+                            "fbsdk-ffi: fb_sdk_join must not be called from callback thread"
+                        );
+                        return;
+                    }
+                    drop(wait_while_joining(&shared, inner));
+                    return;
+                }
+                if let Some(api) = inner.api.as_ref() {
+                    if api.is_callback_thread() {
+                        log::error!(
+                            "fbsdk-ffi: fb_sdk_join must not be called from callback thread"
+                        );
+                        return;
+                    }
+                }
+                let Some(mut api) = inner.api.take() else {
+                    return;
+                };
+                inner.joining = true;
+                drop(inner);
                 api.join();
+                let mut inner = lock_inner(&shared);
+                inner.api = Some(api);
+                inner.joining = false;
+                shared.idle.notify_all();
             }
         },
         (),
@@ -293,10 +424,13 @@ pub extern "C" fn fb_sdk_req_order_insert(
 ) -> c_int {
     catch_unwind(
         || -> c_int {
-            if h.is_null() || order.is_null() {
+            if order.is_null() {
                 return FB_ERR_NULL_HANDLE;
             }
-            let inner = unsafe { &mut *(h as *mut SdkInner) };
+            let Some(shared) = get_handle(h) else {
+                return FB_ERR_NULL_HANDLE;
+            };
+            let mut inner = lock_inner(&shared);
             let api = match inner.api.as_ref() {
                 Some(a) => a,
                 None => return FB_ERR_NOT_INITIALIZED,
@@ -324,10 +458,13 @@ pub extern "C" fn fb_sdk_req_order_cancel(
 ) -> c_int {
     catch_unwind(
         || -> c_int {
-            if h.is_null() || cancel.is_null() {
+            if cancel.is_null() {
                 return FB_ERR_NULL_HANDLE;
             }
-            let inner = unsafe { &mut *(h as *mut SdkInner) };
+            let Some(shared) = get_handle(h) else {
+                return FB_ERR_NULL_HANDLE;
+            };
+            let mut inner = lock_inner(&shared);
             let api = match inner.api.as_ref() {
                 Some(a) => a,
                 None => return FB_ERR_NOT_INITIALIZED,
@@ -387,12 +524,9 @@ pub extern "C" fn fb_sdk_last_error(h: fb_sdk_handle) -> *const c_char {
     }
     let msg = catch_unwind(
         || {
-            if h.is_null() {
-                return String::new();
-            }
-            // 只读访问 last_error；句柄生命周期由调用方保证
-            let inner = unsafe { &*(h as *const SdkInner) };
-            inner.last_error.clone()
+            get_handle(h)
+                .map(|shared| lock_inner(&shared).last_error.clone())
+                .unwrap_or_default()
         },
         String::new(),
     );
@@ -418,31 +552,12 @@ fn catch_unwind<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe, default: T) -
 
 #[allow(dead_code)] // jni feature 关闭时未使用
 pub(crate) fn create_handle_internal() -> fb_sdk_handle {
-    catch_unwind(
-        || {
-            let inner = Box::new(SdkInner {
-                api: Some(FbTraderApi::create()),
-                spi_c: None,
-                last_error: String::new(),
-            });
-            Box::into_raw(inner) as fb_sdk_handle
-        },
-        std::ptr::null_mut(),
-    )
+    catch_unwind(new_handle, std::ptr::null_mut())
 }
 
 #[allow(dead_code)] // jni feature 关闭时未使用
 pub(crate) fn destroy_handle_internal(h: i64) {
-    if h == 0 {
-        return;
-    }
-    let hp = h as fb_sdk_handle;
-    catch_unwind(
-        || {
-            unsafe { drop(Box::from_raw(hp as *mut SdkInner)) };
-        },
-        (),
-    );
+    fb_sdk_destroy(h as fb_sdk_handle);
 }
 
 #[allow(dead_code)] // jni feature 关闭时未使用
@@ -458,7 +573,7 @@ pub(crate) fn init_internal(
     let hp = h as fb_sdk_handle;
     catch_unwind(
         std::panic::AssertUnwindSafe(|| -> c_int {
-            if hp.is_null() || addr.is_empty() {
+            if addr.is_empty() {
                 return FB_ERR_NULL_HANDLE;
             }
             let config = fbsdk_rt::SdkConfig {
@@ -467,18 +582,22 @@ pub(crate) fn init_internal(
                 heart_bt_int,
                 last_report_seq,
             };
-            let inner = unsafe { &mut *(hp as *mut SdkInner) };
+            let Some(shared) = get_handle(hp) else {
+                return FB_ERR_NULL_HANDLE;
+            };
+            let mut inner = lock_inner(&shared);
             let r = {
                 let api = match inner.api.as_mut() {
                     Some(a) => a,
                     None => return FB_ERR_ALREADY_INIT,
                 };
-                if api.is_initialized() {
+                if api.has_started() {
                     return FB_ERR_ALREADY_INIT;
                 }
-                inner.spi_c = None;
                 api.register_spi(spi);
-                api.init(addr, config)
+                let result = api.init(addr, config);
+                inner.callback_thread = api.callback_thread_id();
+                result
             };
             match r {
                 Ok(()) => FB_OK,
@@ -494,19 +613,7 @@ pub(crate) fn init_internal(
 
 #[allow(dead_code)] // jni feature 关闭时未使用
 pub(crate) fn join_internal(h: i64) {
-    let hp = h as fb_sdk_handle;
-    catch_unwind(
-        || {
-            if hp.is_null() {
-                return;
-            }
-            let inner = unsafe { &mut *(hp as *mut SdkInner) };
-            if let Some(api) = inner.api.as_mut() {
-                api.join();
-            }
-        },
-        (),
-    );
+    fb_sdk_join(h as fb_sdk_handle);
 }
 
 #[allow(dead_code)] // jni feature 关闭时未使用
@@ -556,10 +663,10 @@ fn with_api(
 ) -> c_int {
     catch_unwind(
         || -> c_int {
-            if h.is_null() {
+            let Some(shared) = get_handle(h) else {
                 return FB_ERR_NULL_HANDLE;
-            }
-            let inner = unsafe { &mut *(h as *mut SdkInner) };
+            };
+            let mut inner = lock_inner(&shared);
             let r = {
                 let api = match inner.api.as_ref() {
                     Some(a) if a.is_initialized() => a,
@@ -609,5 +716,41 @@ mod tests {
         assert_eq!(empty, "");
 
         fb_sdk_destroy(h);
+    }
+
+    #[test]
+    fn destroy_is_idempotent_and_invalidates_handle() {
+        let h = fb_sdk_create();
+        assert!(!h.is_null());
+        fb_sdk_destroy(h);
+        fb_sdk_destroy(h);
+        assert_eq!(fb_sdk_req_query_account(h, 0), FB_ERR_NULL_HANDLE);
+        let p = fb_sdk_last_error(h);
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), "");
+    }
+
+    #[test]
+    fn concurrent_calls_and_destroy_are_coordinated() {
+        let h = fb_sdk_create() as usize;
+        assert_ne!(h, 0);
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..1_000 {
+                        let rc = fb_sdk_req_query_account(h as fb_sdk_handle, 0);
+                        assert!(matches!(rc, FB_ERR_NOT_INITIALIZED | FB_ERR_NULL_HANDLE));
+                    }
+                })
+            })
+            .collect();
+        std::thread::yield_now();
+        fb_sdk_destroy(h as fb_sdk_handle);
+        for caller in callers {
+            caller.join().unwrap();
+        }
+        assert_eq!(
+            fb_sdk_req_query_account(h as fb_sdk_handle, 0),
+            FB_ERR_NULL_HANDLE
+        );
     }
 }

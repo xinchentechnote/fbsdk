@@ -1,4 +1,4 @@
-# FB-SDK 实现：Rust 内核，FFI 打通 C++ / Java / Python
+# FB-SDK 实现：Rust 内核，FFI 打通 C++ / Java / Python / Go
 
 > 「用 Rust 造极速柜台」第 05 篇
 >
@@ -49,7 +49,7 @@ sequenceDiagram
 
 图里两个 `mpsc` 不是装饰：`req_tx.send()` 成功后，Java 调用线程便可以返回，写线程何时 `recv()` 与这个返回动作并发、先后不保证。因此这里的返回值只表示「请求已进入 SDK 队列」，不表示已经写入 socket，更不表示柜台已经受理；真正的业务结果仍以 `onOrderConfirm` / `onTrade` 等回调为准。回程同理，IO 线程只把按序事件放进事件管道，真正进入 JVM 的动作发生在独立回调线程上。
 
-动线：**内核（fbsdk-rt）→ C 桥（fbsdk-ffi）→ JNI 桥 → Python 桥 → 防漂移 → 四层基准**。
+动线：**内核（fbsdk-rt）→ C 桥（fbsdk-ffi）→ JNI 桥 → Python 桥 → Go 桥 → 防漂移 → 四层基准**。这里的“四层”仍指已有可比数据的 Rust / C++ / Java / Python；Go 目前有功能与回环测试，尚未加入同口径基准。
 
 ## 02 fbsdk-rt：把三线程写成「最简正确结构」
 
@@ -278,47 +278,53 @@ impl Drop for FbTraderApi {
 
 ## 03 fbsdk-ffi：C ABI 层的正反两座桥
 
-**句柄管理**。C 侧的 `void*` 在 Rust 侧始终是有类型的 Box：
+**句柄管理**。C 侧仍看到 `void*`，但它不再是可直接解引用的 Rust 地址，而是一个永不复用的非零整数令牌。令牌在全局注册表中映射到受引用计数保护的状态：
 
 ```rust
 struct SdkInner {
-    api: Option<FbTraderApi>,       // 句柄拥有的 Rust API
-    spi_c: Option<fb_sdk_spi_t>,    // 回调表留档
-    last_error: String,             // fb_sdk_last_error 的数据源
+    api: Option<FbTraderApi>,
+    joining: bool,
+    callback_thread: Option<ThreadId>,
+    last_error: String,
 }
+struct SdkState {
+    inner: Mutex<SdkInner>,
+    idle: Condvar,
+}
+type SharedSdk = Arc<SdkState>;
+static HANDLES: OnceLock<Mutex<HashMap<usize, SharedSdk>>> = OnceLock::new();
 ```
 
-`fb_sdk_create` 与 `fb_sdk_destroy` 严格对称。前者把所有权交成裸指针，后者只取回一次：
+`fb_sdk_create` 分配令牌并登记 `Arc`；每次调用先从注册表克隆一份 `Arc`，所以 destroy 与已进入的请求并发时，状态也会活到请求返回。destroy 先从注册表摘除令牌，随后停机并等待内部线程：
 
 ```rust
 pub extern "C" fn fb_sdk_create() -> fb_sdk_handle {
-    catch_unwind(|| {
-        let inner = Box::new(SdkInner {
-            api: Some(FbTraderApi::create()),
-            spi_c: None,
-            last_error: String::new(),
-        });
-        Box::into_raw(inner) as fb_sdk_handle
-    }, std::ptr::null_mut())
+    catch_unwind(new_handle, std::ptr::null_mut())
 }
 
 pub extern "C" fn fb_sdk_destroy(h: fb_sdk_handle) {
-    if h.is_null() {
-        return;
+    if let Some(shared) = take_handle(h) {
+        let mut inner = wait_while_joining(&shared, lock_inner(&shared));
+        if let Some(api) = inner.api.take() {
+            drop(inner);
+            stop_api(api);
+        }
     }
-    catch_unwind(|| unsafe { drop(Box::from_raw(h as *mut SdkInner)) }, ());
 }
 ```
 
-类型只在 Rust 世界里存在，C 拿到的永远是黑盒。这里也把「谁分配、谁释放」落成了代码：`from_raw` 之后再次 destroy 是 double free，所以 C++/Java/Python 的包装层都会在释放后立刻把句柄清零。
+令牌从注册表摘除后立即失效，重复 destroy 只是空操作，不会 double free。普通线程调用 destroy 会同步等到 IO、writer、callback 三条线程退出；若在 SPI 回调线程内销毁，`stop_api` 先置 shutdown，再把 join 交给短生命周期 reaper，避开“线程 join 自己”的死锁。
 
 **正向桥**（请求路径）：所有函数都遵循同一条流水线——判空 → 取 `&FbTraderApi` → 参数转 FCP 结构 → 调 `req_xxx` → 错误码映射。下单、撤单接收 POD 指针，需要先复制并转换：
 
 ```rust
-if h.is_null() || order.is_null() {
+if order.is_null() {
     return FB_ERR_NULL_HANDLE;
 }
-let inner = unsafe { &mut *(h as *mut SdkInner) };
+let Some(shared) = get_handle(h) else {
+    return FB_ERR_NULL_HANDLE;
+};
+let mut inner = lock_inner(&shared);
 let api = match inner.api.as_ref() {
     Some(api) => api,
     None => return FB_ERR_NOT_INITIALIZED,
@@ -359,9 +365,9 @@ impl TraderSpi for SpiBridge {
 
 回调表里的 `None` = 调用方不关心 → 静默跳过。C++ `TraderSpi` 和 Python 基类为九个回调提供默认空实现；Rust trait 要求实现五个连接/业务回调，四个查询回调默认留空；Java 当前用 interface，九个方法都要实现，通常由项目侧再补一层空适配器。这里不能为了叙述整齐，把四门语言说成完全相同。
 
-需要强调的是 `&pod` 的生命周期：它只覆盖这一次函数指针调用；C/C++ 调用方若要跨回调保存，必须复制，不能留下这个指针。Python 绑定正是在这里主动做了一次拷贝。对 FFI 调用方，正确的生命周期顺序是 **init → 交易 → join → destroy**；`destroy` 能释放句柄，却不能替外部语言证明 `user_data` 仍然有效。
+需要强调的是 `&pod` 的生命周期：它只覆盖这一次函数指针调用；C/C++ 调用方若要跨回调保存，必须复制，不能留下这个指针。Python 绑定正是在这里主动做了一次拷贝。常规生命周期仍建议 **init → 交易 → join → destroy**，但 destroy 本身已经具备停机语义；只要当前回调仍在执行，`user_data` 至少要活到该回调返回。
 
-还有一条容易混淆的线程边界：内核请求方法最终只向 `mpsc::Sender` 入队，不代表包住它的裸句柄天然线程安全。当前 `SdkInner` 还有可变的 `last_error` 与生命周期状态，导出函数会从裸指针取得 `&mut SdkInner`；所以本文这版 C / JNI / ctypes 包装应把**同一句柄的导出调用外部串行化**。若要兑现“`req_*` 可从任意线程并发调用”的公开契约，需要再把句柄状态放进同步原语，或拆成不可变请求核心与单独同步的错误状态。Rust 的 channel 解决的是入队并发，不会自动替 FFI 句柄解决别名规则。
+还有一条容易混淆的线程边界：内核请求方法最终只向 `mpsc::Sender` 入队，但 `FbTraderApi` 还拥有仅 `Send` 的 SPI 和可变生命周期状态，类型本身不承诺 `Sync`；跨线程共享 Rust 实例须外部加锁。C ABI 句柄则由注册表、`Arc`、`Mutex` 与 `Condvar` 共同同步：同一句柄并发请求不会形成重叠 `&mut`，destroy 也会先使令牌失效，再与已经开始的请求/join 会合。channel 解决入队，句柄状态机解决所有权，两层不能混为一谈。
 
 **panic 边界**：除只返回常量的 `fb_sdk_abi_version` 外，所有可能 panic 的导出函数都经过同一个隔离器，panic → 记日志 → 返回默认值或 `FB_ERR_PANIC`：
 
@@ -380,9 +386,9 @@ fn catch_unwind<T>(
 }
 ```
 
-个别闭包持有裸指针引用，需要 `AssertUnwindSafe`——这是 FFI 边界上少数几处「明知故犯」，范围被压在一个导出函数内，注释写明理由。
+JNI 初始化闭包会移动 trait object，因此内部助手用 `AssertUnwindSafe` 把声明范围压在单个边界函数内；句柄本身不再依赖裸指针解引用。
 
-这层保护只负责截住 **Rust panic**，不负责替调用方捕获 C++ 异常。C++ 的 SPI 实现也必须在自己的回调跳板内 catch；让异常穿过 `extern "C"` 再进入 Rust，同样越过了语言边界，不能依赖 `catch_unwind` 兜底。
+这层保护只负责截住 **Rust panic**，不负责捕获外语异常。header-only C++ 包装因此在九个 `noexcept` 跳板里统一 `try/catch` 并写 stderr，C++ 异常不会穿过 `extern "C"`；直接使用原始 C ABI 的调用方仍必须保证回调不会 unwind。
 
 **last_error**：错误文本存在句柄里，导出时复制进 `thread_local!` 的 `CString` 缓冲：
 
@@ -451,7 +457,7 @@ fn new(env: &mut JNIEnv, spi: &JObject) -> Result<JniSpi, jni::errors::Error> {
 }
 ```
 
-示意代码把九个字段压缩成了三个；工程源码中的 `SpiMethods` 会完整缓存九个 ID。只要任意一个名字或签名不匹配，`?` 会立即让桥构造失败，问题在 init 阶段暴露，半初始化的桥不会进入回调线程。生产化还应把 JNI 的 pending exception 清理并翻译成统一的 Java 异常，避免一边返回错误码、一边遗留 `NoSuchMethodError`。
+示意代码把九个字段压缩成了三个；工程源码中的 `SpiMethods` 会完整缓存九个 ID。只要任意一个名字或签名不匹配，`?` 会立即让桥构造失败，问题在 init 阶段暴露，半初始化的桥不会进入回调线程。初始化阶段的 JNI 错误直接让 init 失败；运行阶段的用户回调异常则由统一回调出口处理。
 
 **回调线程 attach 的演进**（本篇第二个干货）。回调线程是 Rust 起的 native 线程，JVM 不认识它，调 Java 方法前必须 attach。最直觉的写法是 scoped attach（guard 析构时 detach）——但每条回报就是一对待久的 `Attach`/`Detach`，µs 级开销，回报洪泛时直接成为吞吐瓶颈。实际的写法：
 
@@ -504,7 +510,7 @@ let args: [JValue; 13] = [
     JValue::Int(t.side.raw() as i32),
     JValue::Int(t.ord_status.raw() as i32),
 ];
-let result = unsafe {
+let _ = unsafe {
     env.call_method_unchecked(
         self.spi.as_obj(), self.m.trade, VOID,
         &args.each_ref().map(JValue::as_jni),
@@ -512,7 +518,7 @@ let result = unsafe {
 };
 ```
 
-工程源码目前忽略了这个 `result`。桥接层不能假设策略回调永不抛异常：Java 异常会作为 pending exception 留在附加线程上，影响后续 JNI 调用。更完整的处理是 `exception_check` 后记录并 `exception_clear`，或者把它升级成断开回调链的 fatal 错误；无论选哪种，都要把策略明确下来。
+`call_method_unchecked` 返回 `JavaException` 时，异常仍以 pending 状态挂在附加线程。统一的 `with_env` 在每次回调后执行 `exception_check`；若发现异常，先 `exception_describe` 输出 Java 类型与堆栈，再 `exception_clear`。当前策略是“记录并继续后续回调”，不会把一条策略异常污染整条 JNI 回调链。
 
 **句柄是 `long`**：`nativeCreate` 返回 i64，Java 侧一个 `long handle` 存着，native 层自管生死，`release()` 显式释放——不依赖 finalize，也没有 Cleaner 的不确定性。
 
@@ -556,7 +562,7 @@ def _to_fb_decimal(value: decimal.Decimal) -> FbDecimal:
 
 必须用 `as_tuple`：`as_integer_ratio` 会约分（1700.55 → 34011/20），分母不再是 10 的幂，换算直接错价。绑定也明确拒绝 `float`，避免把二进制浮点误差伪装成精确报价。这个 bug 是端到端测试抓出来的，测试又一次值回票价。
 
-反向审稿还发现了第二层边界：C 结构只有 `i64 mantissa + i8 scale`，当前 Python 代码没有显式做范围校验，ctypes 对超界整数会静默截断。例如 `Decimal("1e128")` 的 scale 会从 128 绕成 -128。正式绑定应在构造 `FbDecimal` 前检查 `-(2**63) ≤ mantissa < 2**63` 且 `-128 ≤ exponent ≤ 127`，并为上下界各补一组测试；精确换算解决了浮点误差，却不能代替整数范围检查。
+C 结构只有 `i64 mantissa + i8 scale`，ctypes 默认会对超界整数静默截断。例如 `Decimal("1e128")` 的 scale 原本会从 128 绕成 -128。绑定因此在 `FbDecimal` 的构造和字段赋值两处都检查 `-(2**63) ≤ mantissa < 2**63` 且 `-128 ≤ scale ≤ 127`，上下界测试锁住行为；精确换算解决浮点误差，范围校验解决整数承载能力，两层缺一不可。
 
 **② 回调跳板与 GC 的悬垂陷阱（本篇第三个干货）。** ctypes 的 `CFUNCTYPE` 把 Python 函数包成 C 函数指针，调用时自动获取 GIL——回调跑在 SDK 回调线程上，策略代码完全无感。初始化时，绑定会同时强引用 SPI、九个跳板和整张回调表：
 
@@ -597,11 +603,41 @@ def _tramp_trade(self, _user_data, ptr) -> None:
 
 `from_buffer_copy` 为每条回报复制 64～112 字节，换来的是策略想存多久就存多久，绝不会悬挂。这与 Java 侧扁平传参（零对象分配）是同一道选择题的反面答案：Python 反正要为每条回调付 GIL 的大头，小拷贝不改变量级。
 
-防漂移也顺势多了第三只眼：Python 侧在**模块导入时**执行与 `fb_sdk.h` 静态断言相同的 sizeof/offsetof 检查——结构漂移在 `import` 阶段就报错，连测试都不用跑（见下节）。
+防漂移也顺势多了第三只眼：Python 侧在**模块导入时**执行与 `fb_sdk.h` 静态断言相同的 sizeof/offsetof 检查——结构漂移在 `import` 阶段就报错，连测试都不用跑（见后文）。
 
-## 06 防漂移：让 ABI 漂移活不过 CI
+## 06 Go 桥：cgo 回调与跨语言生命周期
 
-上一篇讲过布局断言互为对拍，这里把三侧代码摆在一起看：
+Go 绑定同样复用 `libfbsdk_ffi`，但桥的形态不同：cgo 前导区直接包含权威 `fb_sdk.h`，Go 层提供 `TraderApi` / `Spi`。请求路径把 Go 结构逐字段写入 C POD 后调用 `fb_sdk_req_*`；回报路径由 C 包装函数转入 `//export go_on_*`，再复制成 Go 值交给用户回调。
+
+Go 指针不能随意长期交给 C 保存，因此 `user_data` 没有直接放 `*apiState`。绑定维护一张 `sync.Map` 槽位表，把状态映射成递增 id，再把 id 写进 `C.malloc` 的 8 字节内存：
+
+```go
+func slotNew(st *apiState) unsafe.Pointer {
+    id := slotSeq.Add(1)
+    slotTable.Store(id, st)
+    p := C.malloc(8)
+    *(*C.int64_t)(p) = C.int64_t(id)
+    return p
+}
+
+func slotState(p unsafe.Pointer) *apiState {
+    v, ok := slotTable.Load(*(*int64)(p))
+    if !ok { return nil }
+    return v.(*apiState)
+}
+```
+
+这层间接寻址遵守了 cgo 的指针规则：C 只长期持有 C 内存，Go 对象由 Go 容器强引用。`Close` 先让原生 destroy 停机并等待回调线程退出，再释放槽位，因此顺序生命周期是闭合的。
+
+顺序生命周期闭合之后，还要处理并发。Go `TraderApi` 的操作锁负责稳定读取 handle、阻止 Close 后的新调用和让重复 Close 幂等；Rust C ABI 的注册表负责更底层的竞态：请求先取得 `Arc` 再进 `Mutex`，destroy 先从表中摘除令牌，再与已经进入的请求或 join 会合。因此 `Close` 与请求、另一次 `Close` 并发时，最坏只是请求看到已关闭句柄，不会 use-after-free 或 double free。Go 的 race detector 守 Go 状态，Rust 的所有权层守跨 FFI 句柄。
+
+回调异常也有语言自己的边界。Python 跳板用 `try/except`，C++ 跳板用 `try/catch`，JNI 检查并清除 pending exception，Go 的每个 `go_on_*` 入口则先 `defer recoverCallback(...)`。用户 `Spi` panic 会被记录并结束当前回调，后续回调线程继续工作。
+
+`make test` 会构建 cdylib 后执行 `go test -race ./...`，覆盖精确 ABI 版本、未初始化错误、回调 panic、mock 柜台下单/成交/撤拒、黄金帧，以及可选真柜台回环。仓库 CI 监听 `go/**` 并执行同一命令。
+
+## 07 防漂移：让 ABI 漂移活不过 CI
+
+上一篇讲过布局断言互为对拍，这里把三份布局定义与 Go 的头文件复用摆在一起看：
 
 ```c
 /* fb_sdk.h（C 编译器在编译调用方时断言） */
@@ -621,7 +657,7 @@ assert ctypes.sizeof(FbTrade) == 80
 assert FbTrade.last_px.offset == 56
 ```
 
-规则一句话：**结构变更必须三侧同步更新，否则 CI 红**。不指望人记，指望门禁。布局一致还不等于版本兼容，因此 Python 在加载动态库后再查一次 ABI 版本：
+规则一句话：**结构变更必须同步更新，否则 CI 红**。Rust、C、Python 各有布局断言；Go 不再维护第四份 POD 镜像，而是由 cgo 直接包含 `fb_sdk.h`，构建时执行同一组 C 静态断言。不指望人记，指望门禁。布局一致还不等于版本兼容，因此 Python 在加载动态库后再查一次 ABI 版本：
 
 ```python
 native = NativeLib(ctypes.CDLL(str(candidate)))
@@ -632,13 +668,15 @@ if version != enums.ABI_VERSION:
     )
 ```
 
-布局断言防的是“同一版本的结构悄悄错位”，版本探测防的是“拿 v3 绑定误载 v2 动态库”，两道门解决的是两类问题。
+布局断言防的是“同一版本的结构悄悄错位”，版本探测防的是“绑定误载不兼容动态库”，两道门解决的是两类问题。Go 与 Python 都要求动态库 ABI 与绑定版本精确相等，因此旧版和未来不兼容版都会被拒绝；cgo 又直接消费权威头文件，不再存在手工 POD 镜像漏同步的问题。
+
+Go 还有一条独立的协议防漂移线：`go/mockexchange` 的回包与 Rust `fcp-proto` 生成的黄金帧逐字节对拍。这能发现 wire 编码变化，却不能替代 C POD 的内存布局检查——线上协议与进程内 ABI 是两层不同的契约。
 
 基准数据同样防漂移。Java/C++/Python 的 e2e 基准由「模板帧 + 补丁 seq」驱动：`gen_report_fixture` 生成真实的回报模板帧和序号偏移，mock 柜台按模板满速推送；各侧 setup 做**投喂自校验**——模板与当前协议不符，基准直接失败退出（Python 侧还多查一道：首条确认的 `cl_ord_id` 必须等于模板值）。基准测试最怕静默测错数据：跑得飞快、测的却不是那条路径，数字再漂亮也是自欺。fcp tag 升级后重新生成一次模板即可。
 
-## 07 四层基准：量出跨语言桥的真实成本
+## 08 四层基准：量出跨语言桥的真实成本
 
-方法论一句话：**同一套管线，四层各测一遍，层间差值近似反映绑定层附加成本**。不同语言的 harness 与运行时并不完全相同，所以这里做的是同机同路径的工程估算，不把差值冒充严格的因果分解。三个基准：
+方法论一句话：**同一套管线，已有四层各测一遍，层间差值近似反映绑定层附加成本**。这里的四层是 Rust / C++ / Java / Python；Go 尚无同口径 benchmark，不能仅凭功能测试推断其边界成本。不同语言的 harness 与运行时并不完全相同，所以这里做的是同机同路径的工程估算，不把差值冒充严格的因果分解。三个基准：
 
 | 基准 | 路径 |
 |---|---|
@@ -680,9 +718,9 @@ cargo bench -p fbsdk-rt
 
 方法论兜底一句：e2e 数字高度依赖机器与回环实现，绝对值仅作参考；**同一台机器、同一套管线下的层间关系才是本文想量出来的东西**——而它告诉我们：在这份实现和这台机器上，C++/Java 的桥是纳秒级，Python 的微秒级代价主要来自 ctypes、GIL 与 Python 调用；三线程模型又把回调开销圈在回调侧，心跳与重连仍在 Rust 内核里运行。选 C++ 还是 Java，首先是生态与团队的问题；选 Python，则是用吞吐上限换开发速度，但不拿柜台连接的活性做交换。
 
-## 08 结尾：SDK 篇章收束
+## 09 结尾：SDK 篇章收束
 
-五篇走到这里：协议有了（01–03），SDK 有了（04–05）。策略侧从裸 socket 到 `reqOrderInsert()`，中间的会话管理、按序回报、跨语言桥接全部收进一个 cdylib——一个 Rust 内核，C++、Java、Python 都能接：C++ 纳秒级、Java 纳秒级、Python 微秒级且绑定层零依赖、无需额外编译。
+五篇走到这里：协议有了（01–03），SDK 有了（04–05）。策略侧从裸 socket 到 `reqOrderInsert()`，中间的会话管理、按序回报、跨语言桥接全部收进一个 cdylib——一个 Rust 内核，C++、Java、Python、Go 都能接。现有数据表明 C++/Java 桥是纳秒级、Python 桥是微秒级；Go 已完成 cgo 功能与回环测试，但在补齐并发生命周期、ABI 对拍和同口径基准之前，不提前替它下性能与安全结论。
 
 下一步轮到柜台本尊：**第 06 篇，柜台的架构设计**——收单、风控、撮合、回报流水线怎么排布，回环那 2.7µs 的另一端长什么样。
 

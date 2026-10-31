@@ -43,11 +43,32 @@ _U8_ARR = lambda n: ctypes.c_uint8 * n  # noqa: E731
 class FbDecimal(ctypes.Structure):
     """DECIMAL 的 POD 表示：值 = mantissa × 10^scale。"""
 
+    _MANTISSA_MIN = -(1 << 63)
+    _MANTISSA_MAX = (1 << 63) - 1
+    _SCALE_MIN = -(1 << 7)
+    _SCALE_MAX = (1 << 7) - 1
+
     _fields_ = [
         ("mantissa", ctypes.c_int64),
         ("scale", ctypes.c_int8),
         ("_pad", _U8_ARR(7)),
     ]
+
+    def __init__(self, mantissa: int = 0, scale: int = 0, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.mantissa = mantissa
+        self.scale = scale
+
+    def __setattr__(self, name: str, value) -> None:
+        if name == "mantissa":
+            value = int(value)
+            if not self._MANTISSA_MIN <= value <= self._MANTISSA_MAX:
+                raise OverflowError(f"mantissa 超出 i64 范围：{value}")
+        elif name == "scale":
+            value = int(value)
+            if not self._SCALE_MIN <= value <= self._SCALE_MAX:
+                raise OverflowError(f"scale 超出 i8 范围：{value}")
+        super().__setattr__(name, value)
 
     def as_double(self) -> float:
         """近似浮点值（展示用；精度敏感场景请用 :meth:`as_decimal`）。"""

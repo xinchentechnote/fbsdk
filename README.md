@@ -19,7 +19,7 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 | `fbsdk-ffi/include/fb_sdk.h` / `fb_sdk.hpp` | C/C++ 侧头文件（与 `tests/layout.rs` 的 POD 布局断言互为对拍，结构变更必须两侧同步） |
 | `fbsdk-ffi/examples/cpp_demo.cpp` | C++ 接入示例 |
 | `fbsdk-ffi/examples/cpp_bench.cpp` | C++ 接入层基准 |
-| `fbsdk-ffi/examples/gen_report_fixture.rs` | Java/C++ 基准共用的回报模板帧生成器（fcp tag 升级后重跑） |
+| `fbsdk-ffi/examples/gen_report_fixture.rs` | C++/Java/Python 基准共用的回报模板帧生成器（fcp tag 升级后重跑） |
 | `java/src/main/java/com/fbsdk/` | Java 绑定：`FbTraderApi` / `TraderSpi` |
 | `java/src/test/java/com/fbsdk/` | JMH 基准 + mock 柜台 |
 | `python/fbsdk/` | Python 绑定：ctypes 结构 + 回调跳板（`_ffi.py` 与 `fb_sdk.h` 对拍） |
@@ -39,10 +39,22 @@ FB-SDK v0.3 柜台交易 SDK（CTP-like 风格）：Rust 运行时 + C ABI（cdy
 SDK 经 [`log`](https://docs.rs/log) 门面输出日志（连接/断开/重连、回报缺口补发、panic 边界等），
 调用方自行安装 logger 实现（如 `env_logger`）；未安装时日志静默。
 
+`fbsdk-rt::FbTraderApi` 的 `Req*` 发送路径使用 channel 与原子序号，但 API 本体还拥有 SPI
+和可变生命周期状态，不承诺 `Sync`；跨线程共享同一 Rust 实例仍须由调用方加锁。C ABI
+句柄则使用“不透明令牌 → `Arc<Mutex<SdkInner>>`”注册表：同一句柄调用会被同步，destroy
+先使令牌失效，再等待已经进入的调用和内部线程退出，因此 C/JNI/ctypes/cgo 绑定不会再
+从裸指针构造重叠可变引用。各语言包装对象自身仍不应在成员函数尚未返回时被外部删除。
+
+`fb_sdk_destroy` 已包含停机等待；从 SPI 回调线程调用时，为避免 join 自身，它会先禁止新
+回调，再把等待交给后台回收线程。实例是一次性的：`join` 后重新建会话必须创建新实例。
+
+回调异常在各语言边界统一隔离：C++ 跳板 catch，JNI 描述并清除 pending exception，
+Python 记录异常，Go 跳板 recover panic。异常不会越过 C ABI 或污染下一次回调。
+
 ```sh
-./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
+./scripts/test.sh            # Rust/C ABI：fmt / clippy / test（与 CI 同一套）
 ./scripts/test_python.sh     # Python 绑定测试（布局对拍 + mock 柜台端到端）
-cd go && make test           # Go 绑定测试（构建 cdylib + 回环全链路，-race）
+cd go && make test           # Go 绑定测试（构建 cdylib + 回环全链路，-race；CI 已执行）
 cargo build --release        # LTO profile，产出 cdylib
 cargo bench                  # Rust 管线基准（见下节）
 ./scripts/bench_java.sh      # Java 绑定基准（JMH；内部构建 jni cdylib）
@@ -62,14 +74,23 @@ cargo bench                  # Rust 管线基准（见下节）
 | `./scripts/bench_java.sh`（`java/src/test/java/com/fbsdk/`） | Java JNI 桥：同名三项基准（JMH；参数透传，如 `./scripts/bench_java.sh -f 2`） |
 | `./scripts/bench_python.sh`（`python/benches/bench_binding.py`） | Python ctypes 桥：同名三项基准（arg 透传名称过滤，如 `./scripts/bench_python.sh flood`） |
 
-Java/C++ 的 e2e 基准由 mock 柜台用「模板帧 + 补丁 seq」驱动真实回报回调路径：
+C++/Java/Python 的 e2e 基准由 mock 柜台用「模板帧 + 补丁 seq」驱动真实回报回调路径：
 模板与 seq 偏移由 `cargo run -p fbsdk-ffi --example gen_report_fixture` 生成
-（fcp tag 升级后须重新生成并同步两处），两侧 setup 均做投喂自校验——模板过期
+（fcp tag 升级后须重新生成并同步 C++/Java/Python 三处），三侧 setup 均做投喂自校验——模板过期
 即基准失败退出，不会静默测错数据。
 
 CI 亦以 quick 参数跑四层基准冒烟（`cargo bench` 限 sample/time、JMH 限迭代数）：
 目的在「跑得通 + fixture 防漂移」而非记录数字——共享 runner 噪声大，
 绝对值仅作当日参考，结果随运行写入 workflow summary。
+
+## Go 绑定边界
+
+Go 绑定已覆盖精确 C ABI 版本探测、错误路径、mock 柜台回环、黄金帧对拍、回调 panic
+隔离和可选真柜台验收；CI 监听 `go/**` 并执行 `make test`。`TraderApi` 自身协调并发
+`Init` / `Req*` / `Join` / `Close`，Rust 句柄层再负责跨 FFI 的所有权同步。
+
+cgo 直接包含权威 `fb_sdk.h`，因此每次 Go 构建都会执行头文件中的 size/offset 静态断言；
+加载动态库时还要求 `ABIVersion()` 精确匹配，旧版和未来不兼容版都会被拒绝。
 
 ## 版本
 

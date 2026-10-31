@@ -13,7 +13,7 @@
 - TCP 连接怎么管？断线了怎么办？
 - 登录、心跳、序号对账这些会话杂务谁来干？
 - 回报乱序、重复、缺口怎么处理？
-- C++ 策略、Java 策略、Python 策略，分别怎么接？
+- C++、Java、Python、Go 策略，分别怎么接？
 
 让每个策略都对着 FlexBin 帧手写编解码，显然不现实。策略需要的是一个 SDK：`reqOrderInsert()` 一发，回调里收回报，其余的全别管。
 
@@ -29,12 +29,14 @@ graph TB
         CPP["C++ 策略"]
         JAVA["Java 策略"]
         PY["Python 策略"]
+        GO["Go 策略"]
         RS["Rust 策略"]
     end
     subgraph IF["接口面"]
         HPP["fb_sdk.hpp<br/>C++ RAII 封装"]
         JB["FbTraderApi / TraderSpi<br/>Java 绑定"]
         PYB["FbTraderApi / TraderSpi<br/>Python 绑定（ctypes）"]
+        GOB["TraderApi / Spi<br/>Go 绑定（cgo）"]
         RT["FbTraderApi / TraderSpi<br/>Rust trait"]
     end
     FFI["C ABI：libfbsdk_ffi<br/>句柄 + 回调表 + POD 直传"]
@@ -49,28 +51,30 @@ graph TB
     CPP --> HPP
     JAVA --> JB
     PY --> PYB
+    GO --> GOB
     RS --> RT
     HPP --> FFI
     JB --> FFI
     PYB --> FFI
+    GOB --> FFI
     FFI --> CORE
     RT --> CORE
     CORE --> FCP
     FCP --> EX
 ```
 
-Rust 策略直连内核；C++ 走 C ABI；Java 走 JNI——而 JNI 底层同样是 C ABI；Python 走 ctypes，加载的还是同一个 cdylib。四条路最终汇进同一个 Rust 内核，这就是「一个内核，四种方言」。
+Rust 策略直连内核；C++ 走 C ABI；Java 走 JNI——而 JNI 底层同样是 C ABI；Python 走 ctypes，Go 走 cgo，加载的仍是同一个 cdylib。五条路最终汇进同一个 Rust 内核，这就是「一个内核，多种方言」。
 
 ## 02 设计原点：CTP-like，而不是再造一套 API
 
-FB-SDK 的接口分两面：`FbTraderApi` 是请求接口（线程安全，任意线程可调），`TraderSpi` 是回调接口（在 SDK 专用回调线程上触发）。生命周期与 CTP 逐条对齐：
+FB-SDK 的接口分两面：`FbTraderApi` 是请求接口，`TraderSpi` 是回调接口（在 SDK 专用回调线程上触发）。Rust 请求路径内部用了 channel 与原子序号，但 API 本体还拥有 SPI 和可变生命周期状态，不承诺 `Sync`；跨线程共享同一 Rust 实例须外部加锁。C ABI 则通过“不透明令牌 → `Arc<Mutex<SdkInner>>`”注册表同步同一句柄上的请求、join 与 destroy，并让已进入调用的线程持有 `Arc` 到返回。生命周期与 CTP 逐条对齐：
 
-| CTP | FB-SDK（Rust / C++ / Java / Python） | 说明 |
+| CTP | FB-SDK（Rust / C++ / Java / Python / Go） | 说明 |
 |---|---|---|
 | `CreateFtdcTraderApi` | `create()` / `Create()` / `new FbTraderApi()` / `FbTraderApi()` | 创建实例 |
 | `RegisterSpi` | `register_spi` / `RegisterSpi` / `registerSpi`（各语言同名异构） | 注册回调（init 之前） |
 | `Init` | `init(addr, config)` | 连接 → 登录，**立即返回** |
-| `ReqOrderInsert` 等 | `req_order_insert` 等（C++ 大写驼峰、Java 小写驼峰、Python 蛇形） | 报单、撤单、查询 |
+| `ReqOrderInsert` 等 | `req_order_insert` 等（C++/Go 大写驼峰、Java 小写驼峰、Python 蛇形） | 报单、撤单、查询 |
 | `OnFrontConnected` / `OnRtnOrder` / `OnRtnTrade` | `on_front_connected` / `on_order_confirm` / `on_trade` | 回调 |
 | `Join` / `Release` | `join` | ⚠️ 语义有差异，见下 |
 
@@ -172,11 +176,11 @@ Rust 内核写完，接什么语言都绕不开同一个问题：**边界画在�
 
 - 不能是 C++：C++ 没有跨编译器的稳定 ABI——名字修饰、异常展开、标准库布局，各编译器各玩各的。用 C++ ABI 等于把 SDK 绑死在某个特定编译器版本上。
 - 也不能「每种语言各写一套绑定直连 Rust」：Rust 自身 ABI 同样不稳定，N 种语言 × M 个 Rust 版本是维护灾难。
-- 答案只剩一个：**C ABI**。它是最老牌的通用语，所有语言都有 FFI 通道；Java 的 JNI 底层就是 C ABI，Python 的 ctypes 直接加载 C 动态库。统一走它，一份实现，三处复用。
+- 答案只剩一个：**C ABI**。它是最老牌的通用语，所有语言都有 FFI 通道；Java 的 JNI 底层就是 C ABI，Python 的 ctypes 直接加载 C 动态库，Go 则经 cgo 调用。统一走它，一份实现，多处复用。
 
 边界上只放三样东西：
 
-1. **不透明句柄** `fb_sdk_handle`：Rust 侧把 `Box<SdkInner>` 裸指针化交出去，C 侧当黑盒存取；
+1. **不透明句柄** `fb_sdk_handle`：C 侧当黑盒存取，Rust 侧将其解释为永不复用的整数令牌，经 `Arc` 注册表定位并保活状态；
 2. **回调表** `fb_sdk_spi_t`：一组 C 函数指针 + `user_data` 上下文指针原样回传——CTP 同款手法。每个指针都是 Option 语义，不关心的回调填 NULL 即可；
 3. **POD 消息按值直传**：一笔委托 64 字节，一次 memcpy 过边界。不传指针、不传堆对象、边界两侧互不持有生命周期。
 
@@ -215,7 +219,7 @@ FB_SDK_STATIC_ASSERT(sizeof(fb_new_order_t) == 64, "fb_new_order_t ABI");
 
 **版本契约**：`fb_sdk_abi_version()` 返回独立于 crate 的 semver。真实演进史：v1 初版 → v2 增加查询应答回调 → v3 `fb_sdk_init` 增加 config 结构。调用方加载时探测一下，SDK 升级不再靠猜。
 
-还有一道防漂移门禁。Rust 侧的 `#[repr(C)]` 结构和 C 头文件是两个世界，靠什么保证不悄悄走样？答案是**几侧各写一套布局断言、互为对拍**：C 侧 `FB_SDK_STATIC_ASSERT` 锁 sizeof/offsetof，Rust 侧 `tests/layout.rs` 用同样的断言锁 `#[repr(C)]` 结构；Python 绑定加入后，`fbsdk._ffi` 在模块 import 时做同样的断言——结构变更任何一侧不同步，CI 直接红。人和机器总有一个会忘，门禁不会。
+还有一道防漂移门禁。Rust 侧的 `#[repr(C)]` 结构和 C 头文件是两个世界，靠什么保证不悄悄走样？答案是**几侧各写一套布局断言、互为对拍**：C 侧 `FB_SDK_STATIC_ASSERT` 锁 sizeof/offsetof，Rust 侧 `tests/layout.rs` 用同样的断言锁 `#[repr(C)]` 结构；Python 绑定在模块 import 时做同样的断言；Go 的 cgo 前导区直接包含权威 `fb_sdk.h`，因此每次 Go 构建也会执行 C 静态断言。结构变化任何一侧不同步，CI 直接红。
 
 最后给 C++ 补一块拼图：header-only 的 RAII 封装 `fb_sdk.hpp`，方法名沿用 CTP 的大写驼峰，用法一段代码说完：
 
@@ -231,7 +235,7 @@ api->Join();
 api->Release();
 ```
 
-而「任何语言拿到头文件就能写对接代码」后来有了活的验收：**Python 绑定用纯标准库 ctypes 写成，零第三方依赖、零编译步骤**——结构体逐字段翻译成 `ctypes.Structure`，回调表翻译成 `CFUNCTYPE`，加载的还是同一个 cdylib。C ABI 边界上没有为任何一门语言开小灶，所以每门新语言的接入成本就是「翻译一遍头文件」。
+而「任何语言拿到头文件就能写对接代码」后来有了两份活的验收：**Python 绑定用纯标准库 ctypes 写成，Go 绑定用 cgo 写成**——Python 逐字段翻译 POD 与回调表，Go 则让 cgo 直接消费同一份头文件，加载的仍是同一个 cdylib。C ABI 边界上没有为任何一门语言开小灶；手工镜像用独立布局断言，能直接包含头文件的绑定则复用权威静态断言。
 
 ## 06 结尾：契约已定，下一篇上代码
 
@@ -240,9 +244,9 @@ api->Release();
 - **接口 CTP-like**——策略开发者的迁移成本趋近于零；
 - **三线程隔离**——回调再慢也不拖垮会话；
 - **序号续传**——断线透明，回报不丢不重；
-- **C ABI 单一边界**——一个 Rust 内核，C++/Java/Python（乃至任何有 FFI 的语言）都能接。
+- **C ABI 单一边界**——一个 Rust 内核，C++/Java/Python/Go（乃至任何有 FFI 的语言）都能接。
 
-下一篇把契约落成代码：SeqTracker 与三线程的实现细节、C 桥、JNI 桥与 Python 桥的三座桥，以及四层基准量出的跨语言真实成本。再往后，轮到柜台本尊登场——第 06 篇，柜台的架构设计。
+下一篇把契约落成代码：SeqTracker 与三线程的实现细节、C/JNI/Python/Go 四座桥，以及现有四层基准量出的跨语言真实成本。再往后，轮到柜台本尊登场——第 06 篇，柜台的架构设计。
 
 ---
 

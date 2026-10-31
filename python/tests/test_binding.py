@@ -15,7 +15,7 @@ import pytest
 
 import fbsdk
 import fbsdk._ffi as ffi
-from fbsdk import FbSdkError, FbTraderApi, TraderSpi
+from fbsdk import FbDecimal, FbSdkError, FbTraderApi, TraderSpi
 
 from mock_exchange import MockExchange  # pytest 将 tests/ 目录插入 sys.path
 
@@ -203,3 +203,18 @@ def test_price_conversion():
         _to_fb_decimal(decimal.Decimal("NaN"))
     with pytest.raises(ValueError):
         _to_fb_decimal(decimal.Decimal("Infinity"))
+    for value in ((1 << 63, 0), (-(1 << 63) - 1, 0), (1, 128), (1, -129)):
+        with pytest.raises(OverflowError):
+            _to_fb_decimal(value)
+    with pytest.raises(OverflowError):
+        _to_fb_decimal(decimal.Decimal("1E+128"))
+    with pytest.raises(OverflowError):
+        _to_fb_decimal(decimal.Decimal("9223372036854775808"))
+
+
+def test_fb_decimal_rejects_mutation_overflow():
+    d = FbDecimal(1, 0)
+    with pytest.raises(OverflowError):
+        d.mantissa = 1 << 63
+    with pytest.raises(OverflowError):
+        d.scale = 128

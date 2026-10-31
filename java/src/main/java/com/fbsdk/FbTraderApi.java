@@ -11,14 +11,15 @@ package com.fbsdk;
  *   api.join();
  *   api.release();
  *
- * 线程契约：reqXxx 可从任意线程调用；回调在 SDK 专用回调线程触发。
+ * 线程契约：回调在 SDK 专用回调线程触发；C 句柄层会协调并发请求与销毁。
+ * TraderSpi 抛出的异常会记录并清除，不会污染后续 JNI 回调。
  */
 public final class FbTraderApi {
     static {
         System.loadLibrary("fbsdk_ffi"); // libfbsdk_ffi.so（--features jni 构建）
     }
 
-    private long handle;
+    private volatile long handle;
     private TraderSpi spi;
 
     public FbTraderApi() {
@@ -95,7 +96,7 @@ public final class FbTraderApi {
         return nativeReqQueryTrade(handle, clOrdId, execId);
     }
 
-    /** 释放实例。 */
+    /** 释放实例并停机；非回调线程调用时等待内部线程退出。 */
     public void release() {
         nativeDestroy(handle);
         handle = 0;

@@ -8,6 +8,7 @@ on:
       - "fbsdk-ffi/**"
       - "java/**"
       - "python/**"
+      - "go/**"
       - "scripts/**"
       - ".github/workflows/ci.yml"
   pull_request:
@@ -16,6 +17,7 @@ on:
       - "fbsdk-ffi/**"
       - "java/**"
       - "python/**"
+      - "go/**"
       - "scripts/**"
       - ".github/workflows/ci.yml"
 
@@ -97,6 +99,15 @@ jobs:
       # 端到端用例配 mock 柜台跑真实回调路径）
       - name: Python 绑定测试
         run: ./scripts/test_python.sh
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - name: Go 绑定测试（含 race detector / C ABI 静态断言）
+        working-directory: go
+        run: make test
 
       # ---- 基准冒烟（quick 参数）：跑得通 + fixture 防漂移自校验；
       # 共享 runner 噪声大，数字仅作当日参考，不用于跨运行对比 ----

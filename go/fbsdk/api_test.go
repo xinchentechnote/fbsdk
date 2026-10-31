@@ -55,9 +55,9 @@ func (r *recorder) OnQueryAccountRsp(x *AccountRsp) {
 	r.accounts = append(r.accounts, &cp)
 	r.mu.Unlock()
 }
-func (r *recorder) OnQueryPositionRsp(*PositionRsp)             {}
-func (r *recorder) OnQueryOrderRsp(*OrderQryRsp)                {}
-func (r *recorder) OnQueryTradeRsp(*TradeQryRsp)                {}
+func (r *recorder) OnQueryPositionRsp(*PositionRsp) {}
+func (r *recorder) OnQueryOrderRsp(*OrderQryRsp)    {}
+func (r *recorder) OnQueryTradeRsp(*TradeQryRsp)    {}
 
 func (r *recorder) snapshot() (conns int, confirms, trades int) {
 	r.mu.Lock()
@@ -78,11 +78,22 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) 
 	return false
 }
 
-// TestABIVersion —— C ABI 存在且 ≥ 3。
+// TestABIVersion —— C ABI 与 Go 绑定精确匹配。
 func TestABIVersion(t *testing.T) {
-	if v := ABIVersion(); v < minABIVersion {
-		t.Fatalf("ABI 版本 %d < %d（先 cargo build -p fbsdk-ffi --release）", v, minABIVersion)
+	if v := ABIVersion(); v != abiVersion {
+		t.Fatalf("ABI 版本 %d != %d（先 cargo build -p fbsdk-ffi --release）", v, abiVersion)
 	}
+}
+
+type panicSpi struct{ recorder }
+
+func (p *panicSpi) OnFrontConnected() { panic("expected callback panic") }
+
+func TestCallbackPanicIsRecovered(t *testing.T) {
+	st := &apiState{spiImpl: &panicSpi{}}
+	p := slotNew(st)
+	defer slotFree(p)
+	go_on_front_connected(p)
 }
 
 // TestNotInitialized —— 未 Init 的请求返回 ErrNotInitialized。

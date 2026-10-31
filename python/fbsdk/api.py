@@ -20,9 +20,9 @@
     api.join()
     api.release()
 
-线程契约（与 CTP 一致）：
+线程契约：
 * SPI 回调在 SDK 专用回调线程触发（ctypes 自动获取 GIL）；
-* ``req_*`` 可从任意线程调用（入队即返回）；
+* C 句柄层会协调并发请求与销毁；
 * **不可在回调里调用** :meth:`FbTraderApi.join`——会等回调线程自身退出而死锁；
 * 回调参数是 POD 结构的**私有拷贝**，可安全跨回调持有；
 * 回调内抛出的异常被捕获并记录（``logging``），不会传回 SDK。
@@ -167,7 +167,7 @@ class FbTraderApi:
         if not self._handle:
             raise FbSdkError(enums.FB_ERR_NULL_HANDLE, "fb_sdk_create 失败")
         self._spi: Optional[TraderSpi] = None
-        # 跳板与回调表须存活到 destroy 之后——SDK 线程持有的裸指针指向它们
+        # 跳板与回调表须存活到 destroy 返回——SDK 回调线程持有函数指针。
         self._tramps: list = []
         self._spi_table: Optional[_ffi.FbSdkSpi] = None
         self._joined = False
@@ -257,13 +257,13 @@ class FbTraderApi:
         self._joined = True
 
     def release(self) -> None:
-        """销毁实例（幂等；应先 :meth:`join`）。"""
+        """停机并销毁实例（幂等；通常等待内部线程退出）。"""
         h, self._handle = self._handle, 0
         self._joined = False
         if h:
             self._native.destroy(h)
-        # 跳板引用保留到实例回收：未 join 直接 release 时可能有在飞回调，
-        # 提前清掉会让 SDK 线程踩到已释放的闭包（代价只是几个小对象晚点回收）
+        # 回调线程内 release 会把 join 交给后台回收器；当前 bound method 仍持有
+        # self，跳板引用继续保留到实例回收。
         self._spi = None
 
     def __enter__(self) -> "FbTraderApi":
@@ -282,7 +282,7 @@ class FbTraderApi:
         except Exception:
             pass
 
-    # ---- 交易请求（任意线程可调；入队即返回）----
+    # ---- 交易请求（C 句柄层协调并发；入队即返回）----
 
     def _next_cl_ord_id(self) -> int:
         with self._lock:

@@ -221,6 +221,9 @@ FB_SDK_STATIC_ASSERT(sizeof(fb_sdk_spi_t) == 80, "fb_sdk_spi_t ABI");
 /* ---- API ---- */
 uint32_t fb_sdk_abi_version(void);
 fb_sdk_handle fb_sdk_create(void);
+/* 停机并销毁句柄（重复调用同一已失效句柄为空操作）。通常会等待后台线程退出；
+ * 若从 SPI 回调线程调用，则停机后把等待交给后台回收线程，当前回调返回后不再
+ * 触发新回调。函数返回后句柄失效。 */
 void fb_sdk_destroy(fb_sdk_handle h);
 /* cfg 拷贝保存，调用返回后即可释放 */
 int32_t fb_sdk_init(fb_sdk_handle h, const char *addr,

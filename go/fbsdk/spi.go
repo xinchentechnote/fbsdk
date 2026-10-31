@@ -7,6 +7,7 @@ package fbsdk
 //     不影响网络收发，但会延迟后续回报；实现内如需跨 goroutine 传递请自行同步；
 //   - 查询应答可能多条，IsLast 标记本批结束；
 //   - 传入的结构体指针仅在本次回调内有效，需要留存请拷贝。
+//   - 回调 panic 会由 cgo 跳板 recover 并记录，当前回调提前结束，后续回调继续。
 type Spi interface {
 	// OnFrontConnected —— TCP 连接建立（含自动重连成功）。
 	OnFrontConnected()

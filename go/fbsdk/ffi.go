@@ -5,165 +5,14 @@ package fbsdk
 //   CGO_LDFLAGS="-L<fbsdk-ffi cdylib 所在目录>"
 // 仓库内开发用 make test（已自动注入）。
 #cgo LDFLAGS: -lfbsdk_ffi
+#cgo CFLAGS: -I${SRCDIR}/../../fbsdk-ffi/include
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include "fb_sdk.h"
 
-// ===== POD 结构（与 fbsdk-ffi/src/pod.rs 的 #[repr(C)] 定义逐一对应）=====
-// 布局断言由 Rust 侧 tests/layout.rs 锁定；Go 侧一律字段级赋值，不依赖填充。
-
-typedef struct { int64_t mantissa; int8_t scale; uint8_t _pad[7]; } fb_decimal_t;
-
-typedef struct {
-    uint64_t seq_num;
-    uint64_t cl_ord_id;
-    int64_t  order_qty;
-    fb_decimal_t price;
-    uint32_t security_id;
-    uint32_t account_id;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  ord_type;
-    uint8_t  has_tif;
-    uint8_t  time_in_force;
-    uint8_t  _reserved[6];
-} fb_new_order_t;
-
-typedef struct {
-    uint64_t seq_num;
-    int64_t  transact_time;
-    uint64_t cl_ord_id;
-    uint64_t orig_cl_ord_id;
-    int64_t  order_qty;
-    int64_t  leaves_qty;
-    uint8_t  exec_type;
-    uint8_t  ord_status;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  has_rej_reason;
-    uint16_t rej_reason;
-    uint32_t security_id;
-    uint8_t  _pad[4];
-} fb_confirm_t;
-
-typedef struct {
-    uint64_t seq_num;
-    int64_t  transact_time;
-    uint64_t cl_ord_id;
-    uint64_t exec_id;
-    int64_t  last_qty;
-    int64_t  cum_qty;
-    int64_t  leaves_qty;
-    fb_decimal_t last_px;
-    uint32_t security_id;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  ord_status;
-    uint8_t  _pad[1];
-} fb_trade_t;
-
-typedef struct {
-    uint64_t seq_num;
-    int64_t  transact_time;
-    uint64_t cl_ord_id;
-    uint64_t orig_cl_ord_id;
-    uint16_t cxl_rej_reason;
-    uint8_t  ord_status;
-    uint8_t  market;
-    uint32_t security_id;
-    uint8_t  _pad[4];
-} fb_cancel_reject_t;
-
-typedef struct {
-    uint64_t seq_num;
-    uint64_t cl_ord_id;
-    uint64_t orig_cl_ord_id;
-    uint32_t security_id;
-    uint32_t account_id;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  _pad[6];
-} fb_cancel_t;
-
-typedef struct {
-    uint16_t session_status;
-    uint32_t account_id;
-    uint8_t  market;
-    uint8_t  is_last;
-    fb_decimal_t available;
-    fb_decimal_t frozen;
-    fb_decimal_t total_equity;
-    uint8_t  currency[16];
-} fb_account_rsp_t;
-
-typedef struct {
-    uint16_t session_status;
-    uint32_t account_id;
-    uint32_t security_id;
-    uint8_t  market;
-    uint8_t  is_last;
-    int64_t  total_qty;
-    int64_t  leaves_qty;
-    int64_t  frozen_qty;
-    fb_decimal_t cost_price;
-    uint8_t  has_market_px;
-    fb_decimal_t market_px;
-    uint8_t  has_pnl;
-    fb_decimal_t pnl;
-    uint8_t  _pad[4];
-} fb_position_rsp_t;
-
-typedef struct {
-    uint16_t session_status;
-    uint64_t cl_ord_id;
-    uint32_t security_id;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  ord_status;
-    uint8_t  is_last;
-    fb_decimal_t price;
-    int64_t  order_qty;
-    int64_t  cum_qty;
-    int64_t  leaves_qty;
-    int64_t  transact_time;
-} fb_order_qry_rsp_t;
-
-typedef struct {
-    uint16_t session_status;
-    uint64_t cl_ord_id;
-    uint64_t exec_id;
-    uint32_t security_id;
-    uint8_t  market;
-    uint8_t  side;
-    uint8_t  ord_status;
-    uint8_t  is_last;
-    fb_decimal_t last_px;
-    int64_t  last_qty;
-    int64_t  transact_time;
-} fb_trade_qry_rsp_t;
-
-// ===== 会话配置与回调表（与 fbsdk-ffi/src/lib.rs 的 #[repr(C)] 一致）=====
-
-typedef struct {
-    const char* client_id;
-    const char* token;
-    uint64_t last_report_seq;
-    uint16_t heart_bt_int;
-    uint8_t  _pad[6];
-} fb_sdk_config_t;
-
-typedef struct fb_sdk_spi_t {
-    void* user_data;
-    void (*on_front_connected)(void* user_data);
-    void (*on_disconnected)(void* user_data, const char* reason);
-    void (*on_order_confirm)(void* user_data, const fb_confirm_t* confirm);
-    void (*on_trade)(void* user_data, const fb_trade_t* trade);
-    void (*on_cancel_reject)(void* user_data, const fb_cancel_reject_t* reject);
-    void (*on_query_account_rsp)(void* user_data, const fb_account_rsp_t* rsp);
-    void (*on_query_position_rsp)(void* user_data, const fb_position_rsp_t* rsp);
-    void (*on_query_order_rsp)(void* user_data, const fb_order_qry_rsp_t* rsp);
-    void (*on_query_trade_rsp)(void* user_data, const fb_trade_qry_rsp_t* rsp);
-} fb_sdk_spi_t;
+// POD、配置、回调表和导出函数全部取自权威 fb_sdk.h；其中的
+// FB_SDK_STATIC_ASSERT 会在每次 cgo 构建时执行。
 
 // Go 桥函数（//export 生成，见 _cgo_export.h；cgo 导出为非 const 指针签名）
 void go_on_front_connected(void* user_data);
@@ -205,26 +54,13 @@ static fb_sdk_spi_t make_spi_table(void* user_data) {
     return s;
 }
 
-// SDK 实例句柄（不透明指针）
-typedef void* fb_sdk_handle;
-
-uint32_t fb_sdk_abi_version(void);
-fb_sdk_handle fb_sdk_create(void);
-void fb_sdk_destroy(fb_sdk_handle h);
-int fb_sdk_init(fb_sdk_handle h, const char* addr, const fb_sdk_config_t* cfg, const fb_sdk_spi_t* spi);
-void fb_sdk_join(fb_sdk_handle h);
-int fb_sdk_req_order_insert(fb_sdk_handle h, const fb_new_order_t* order);
-int fb_sdk_req_order_cancel(fb_sdk_handle h, const fb_cancel_t* cancel);
-int fb_sdk_req_query_account(fb_sdk_handle h, uint32_t account_id);
-int fb_sdk_req_query_position(fb_sdk_handle h, uint32_t account_id, uint32_t security_id);
-int fb_sdk_req_query_order(fb_sdk_handle h, uint64_t cl_ord_id);
-int fb_sdk_req_query_trade(fb_sdk_handle h, uint64_t cl_ord_id, uint64_t exec_id);
 */
 import "C"
 
 import (
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -232,16 +68,16 @@ import (
 
 // 错误码（fbsdk-ffi/lib.rs 常量）。
 const (
-	rcOK              = 0
-	rcNullHandle      = -1
-	rcNotInitialized  = -2
-	rcAlreadyInit     = -3
-	rcSendFailed      = -4
-	rcPanic           = -99
+	rcOK             = 0
+	rcNullHandle     = -1
+	rcNotInitialized = -2
+	rcAlreadyInit    = -3
+	rcSendFailed     = -4
+	rcPanic          = -99
 )
 
-// ABI 兼容要求（fbsdk-ffi FB_SDK_ABI_VERSION；3 = 增加 fb_sdk_config_t）。
-const minABIVersion = 3
+// ABI 精确版本（fbsdk-ffi FB_SDK_ABI_VERSION；3 = 增加 fb_sdk_config_t）。
+const abiVersion = 3
 
 var (
 	// ErrNotInitialized —— SDK 未初始化（先 Init）。
@@ -271,7 +107,7 @@ func errFor(rc C.int) error {
 	}
 }
 
-// ABIVersion —— 返回 Rust 核心 C ABI 版号（Go 绑定要求 ≥ 3）。
+// ABIVersion —— 返回 Rust 核心 C ABI 版号（Go 绑定要求精确匹配 3）。
 func ABIVersion() uint32 { return uint32(C.fb_sdk_abi_version()) }
 
 // ---------------------------------------------------------------- 槽位表：C user_data → Go 状态
@@ -299,6 +135,9 @@ func slotFree(p unsafe.Pointer) {
 }
 
 func slotState(p unsafe.Pointer) *apiState {
+	if p == nil {
+		return nil
+	}
 	v, ok := slotTable.Load(*(*int64)(p))
 	if !ok {
 		return nil
@@ -306,10 +145,17 @@ func slotState(p unsafe.Pointer) *apiState {
 	return v.(*apiState)
 }
 
+func recoverCallback(name string) {
+	if value := recover(); value != nil {
+		log.Printf("fbsdk: %s callback panic recovered: %v", name, value)
+	}
+}
+
 // ---------------------------------------------------------------- Go 桥（Rust 回调线程 → Spi）
 
 //export go_on_front_connected
 func go_on_front_connected(userData unsafe.Pointer) {
+	defer recoverCallback("OnFrontConnected")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnFrontConnected()
@@ -319,6 +165,7 @@ func go_on_front_connected(userData unsafe.Pointer) {
 
 //export go_on_disconnected
 func go_on_disconnected(userData unsafe.Pointer, reason *C.char) {
+	defer recoverCallback("OnDisconnected")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnDisconnected(C.GoString(reason))
@@ -328,6 +175,7 @@ func go_on_disconnected(userData unsafe.Pointer, reason *C.char) {
 
 //export go_on_order_confirm
 func go_on_order_confirm(userData unsafe.Pointer, confirm *C.fb_confirm_t) {
+	defer recoverCallback("OnOrderConfirm")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnOrderConfirm(&OrderConfirm{
@@ -351,6 +199,7 @@ func go_on_order_confirm(userData unsafe.Pointer, confirm *C.fb_confirm_t) {
 
 //export go_on_trade
 func go_on_trade(userData unsafe.Pointer, trade *C.fb_trade_t) {
+	defer recoverCallback("OnTrade")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnTrade(&Trade{
@@ -373,6 +222,7 @@ func go_on_trade(userData unsafe.Pointer, trade *C.fb_trade_t) {
 
 //export go_on_cancel_reject
 func go_on_cancel_reject(userData unsafe.Pointer, reject *C.fb_cancel_reject_t) {
+	defer recoverCallback("OnCancelReject")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnCancelReject(&CancelReject{
@@ -391,6 +241,7 @@ func go_on_cancel_reject(userData unsafe.Pointer, reject *C.fb_cancel_reject_t) 
 
 //export go_on_query_account_rsp
 func go_on_query_account_rsp(userData unsafe.Pointer, rsp *C.fb_account_rsp_t) {
+	defer recoverCallback("OnQueryAccountRsp")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnQueryAccountRsp(&AccountRsp{
@@ -409,6 +260,7 @@ func go_on_query_account_rsp(userData unsafe.Pointer, rsp *C.fb_account_rsp_t) {
 
 //export go_on_query_position_rsp
 func go_on_query_position_rsp(userData unsafe.Pointer, rsp *C.fb_position_rsp_t) {
+	defer recoverCallback("OnQueryPositionRsp")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnQueryPositionRsp(&PositionRsp{
@@ -432,6 +284,7 @@ func go_on_query_position_rsp(userData unsafe.Pointer, rsp *C.fb_position_rsp_t)
 
 //export go_on_query_order_rsp
 func go_on_query_order_rsp(userData unsafe.Pointer, rsp *C.fb_order_qry_rsp_t) {
+	defer recoverCallback("OnQueryOrderRsp")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnQueryOrderRsp(&OrderQryRsp{
@@ -454,6 +307,7 @@ func go_on_query_order_rsp(userData unsafe.Pointer, rsp *C.fb_order_qry_rsp_t) {
 
 //export go_on_query_trade_rsp
 func go_on_query_trade_rsp(userData unsafe.Pointer, rsp *C.fb_trade_qry_rsp_t) {
+	defer recoverCallback("OnQueryTradeRsp")
 	if st := slotState(userData); st != nil {
 		if spi := st.spi(); spi != nil {
 			spi.OnQueryTradeRsp(&TradeQryRsp{
@@ -480,7 +334,7 @@ func cDecimal(d C.fb_decimal_t) Decimal {
 
 // apiState —— 一路 SDK 实例的 Go 侧状态（slot 表持有）。
 type apiState struct {
-	mu  sync.Mutex
+	mu      sync.Mutex
 	spiImpl Spi
 }
 
@@ -508,16 +362,19 @@ type Config struct {
 	HeartBtInt uint16
 }
 
-// TraderApi —— FB-SDK Trader API（线程安全；Api/Spi 分离，CTP-like）。
+// TraderApi —— FB-SDK Trader API（Api/Spi 分离，CTP-like）。
 //
 // 断线自动重连、心跳维持、回报序号跟踪与缺口续传由 Rust 核心实现；
 // 断线期间积压的请求作废，重连后由调用方重发。
-// 用完必须 Close（或 Join 后不再使用）——释放 Rust 实例与回调槽位。
+// 生命周期与请求调用可从多个 goroutine 并发发起；Close 会阻止新调用并等待
+// 已进入原生层的调用安全退出。用完必须 Close，释放 Rust 实例与回调槽位。
 type TraderApi struct {
+	mu       sync.Mutex
 	handle   C.fb_sdk_handle
 	userData unsafe.Pointer
 	state    *apiState
-	closed   atomic.Bool
+	joined   bool
+	closed   bool
 }
 
 // Create —— 创建 API 实例（此后 RegisterSpi → Init）。
@@ -530,13 +387,19 @@ func Create() *TraderApi {
 
 // RegisterSpi —— 注册回调（Init 之前调用）。
 func (a *TraderApi) RegisterSpi(spi Spi) {
-	a.state.setSpi(spi)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.closed && a.state != nil {
+		a.state.setSpi(spi)
+	}
 }
 
 // Init —— 启动（连接 → 登录 → 交易循环），立即返回；
 // 连接结果经 OnFrontConnected / OnDisconnected 通知。
 func (a *TraderApi) Init(addr string, cfg Config) error {
-	if a.closed.Load() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.joined {
 		return ErrClosed
 	}
 	if a.state == nil {
@@ -545,9 +408,12 @@ func (a *TraderApi) Init(addr string, cfg Config) error {
 	if a.state.spi() == nil {
 		return errors.New("fbsdk: 必须先 RegisterSpi")
 	}
-	if ABIVersion() < minABIVersion {
-		return fmt.Errorf("fbsdk: C ABI 版本过旧（%d < %d），请重新构建 fbsdk-ffi",
-			ABIVersion(), minABIVersion)
+	if a.userData != nil {
+		return ErrAlreadyInit
+	}
+	if version := ABIVersion(); version != abiVersion {
+		return fmt.Errorf("fbsdk: C ABI 版本不匹配（动态库 %d，Go 绑定 %d），请重新构建 fbsdk-ffi",
+			version, abiVersion)
 	}
 	cAddr := C.CString(addr)
 	defer C.free(unsafe.Pointer(cAddr))
@@ -577,31 +443,49 @@ func (a *TraderApi) Init(addr string, cfg Config) error {
 
 // Join —— 停止 SDK 并等待内部线程退出（不可在 Spi 回调内调用——死锁）。
 func (a *TraderApi) Join() {
-	if a.closed.Swap(true) {
+	a.mu.Lock()
+	if a.closed || a.joined {
+		a.mu.Unlock()
 		return
 	}
-	if a.handle != nil {
-		C.fb_sdk_join(a.handle)
+	a.joined = true
+	handle := a.handle
+	a.mu.Unlock()
+	if handle != nil {
+		C.fb_sdk_join(handle)
 	}
 }
 
 // Close —— Join 并销毁 Rust 实例（幂等；Join 后调用亦安全）。
 func (a *TraderApi) Close() {
-	a.Join()
-	if a.handle != nil {
-		C.fb_sdk_destroy(a.handle)
-		a.handle = nil
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
 	}
-	slotFree(a.userData)
+	a.closed = true
+	a.joined = true
+	handle := a.handle
+	userData := a.userData
+	a.handle = nil
 	a.userData = nil
+	a.mu.Unlock()
+	if handle != nil {
+		C.fb_sdk_destroy(handle)
+	}
+	slotFree(userData)
 }
 
-// req —— with_api 语义的统一入口。
-func (a *TraderApi) req(rc C.int) error {
-	if a.closed.Load() {
+// req —— 获取稳定句柄后进入 C ABI；Rust 句柄层协调并发请求与销毁。
+func (a *TraderApi) req(call func(C.fb_sdk_handle) C.int) error {
+	a.mu.Lock()
+	if a.closed || a.joined || a.handle == nil {
+		a.mu.Unlock()
 		return ErrClosed
 	}
-	return errFor(rc)
+	handle := a.handle
+	a.mu.Unlock()
+	return errFor(call(handle))
 }
 
 // ReqOrderInsert —— 下单（SeqNum 自动分配）。
@@ -620,7 +504,9 @@ func (a *TraderApi) ReqOrderInsert(o *NewOrderSingle) error {
 		c.has_tif = 1
 		c.time_in_force = C.uint8_t(o.TimeInForce)
 	}
-	return a.req(C.fb_sdk_req_order_insert(a.handle, &c))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_order_insert(handle, &c)
+	})
 }
 
 // ReqOrderCancel —— 撤单（SeqNum 自动分配）。
@@ -633,27 +519,37 @@ func (a *TraderApi) ReqOrderCancel(c *OrderCancel) error {
 	cc.account_id = C.uint32_t(c.AccountID)
 	cc.market = C.uint8_t(c.Market)
 	cc.side = C.uint8_t(c.Side)
-	return a.req(C.fb_sdk_req_order_cancel(a.handle, &cc))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_order_cancel(handle, &cc)
+	})
 }
 
 // ReqQueryAccount —— 资金查询（accountID=0 全部）。
 func (a *TraderApi) ReqQueryAccount(accountID uint32) error {
-	return a.req(C.fb_sdk_req_query_account(a.handle, C.uint32_t(accountID)))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_query_account(handle, C.uint32_t(accountID))
+	})
 }
 
 // ReqQueryPosition —— 持仓查询。
 func (a *TraderApi) ReqQueryPosition(accountID, securityID uint32) error {
-	return a.req(C.fb_sdk_req_query_position(a.handle, C.uint32_t(accountID), C.uint32_t(securityID)))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_query_position(handle, C.uint32_t(accountID), C.uint32_t(securityID))
+	})
 }
 
 // ReqQueryOrder —— 当日委托查询。
 func (a *TraderApi) ReqQueryOrder(clOrdID uint64) error {
-	return a.req(C.fb_sdk_req_query_order(a.handle, C.uint64_t(clOrdID)))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_query_order(handle, C.uint64_t(clOrdID))
+	})
 }
 
 // ReqQueryTrade —— 当日成交查询。
 func (a *TraderApi) ReqQueryTrade(clOrdID, execID uint64) error {
-	return a.req(C.fb_sdk_req_query_trade(a.handle, C.uint64_t(clOrdID), C.uint64_t(execID)))
+	return a.req(func(handle C.fb_sdk_handle) C.int {
+		return C.fb_sdk_req_query_trade(handle, C.uint64_t(clOrdID), C.uint64_t(execID))
+	})
 }
 
 func goDecimal(d Decimal) C.fb_decimal_t {
