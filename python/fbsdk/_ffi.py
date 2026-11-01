@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import decimal
+import operator
 import os
 import sys
 from pathlib import Path
@@ -61,11 +62,11 @@ class FbDecimal(ctypes.Structure):
 
     def __setattr__(self, name: str, value) -> None:
         if name == "mantissa":
-            value = int(value)
+            value = operator.index(value)
             if not self._MANTISSA_MIN <= value <= self._MANTISSA_MAX:
                 raise OverflowError(f"mantissa 超出 i64 范围：{value}")
         elif name == "scale":
-            value = int(value)
+            value = operator.index(value)
             if not self._SCALE_MIN <= value <= self._SCALE_MAX:
                 raise OverflowError(f"scale 超出 i8 范围：{value}")
         super().__setattr__(name, value)

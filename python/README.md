@@ -83,7 +83,8 @@ api.release()
 差异点：
 
 * 价格参数接受 `decimal.Decimal`（精确转换）或 `(mantissa, scale)` 定点二元组；
-  **不接受 float**（二进制误差）。
+  **不接受 float**（二进制误差）；超出 C ABI 的 i64 mantissa / i8 scale 范围时抛
+  `OverflowError`，不会让 ctypes 静默截断。
 * `cl_ord_id` 缺省由绑定层自增分配（CTP 习惯是调用方自管，显式传参即可）。
 * 回调参数是 POD 结构拷贝，可安全跨回调持有；数值字段为 raw int，
   与 `Market`/`Side`/`ExecType` 等 `IntEnum` 直接可比。
@@ -94,7 +95,7 @@ api.release()
 
 * SPI 回调在 SDK 专用回调线程触发（ctypes 自动获取/释放 GIL）；
 * C 句柄层会协调同一实例上的并发请求与销毁；
-* **不可在回调里调用 `join()`**——会等回调线程自身退出而死锁；
+* **不可在回调里调用 `join()`**——C 层会拒绝该调用并记录错误；
 * `release()` 会停机并销毁；非回调线程调用时等待内部线程退出，回调线程调用时把
   等待交给后台回收器；
 * 回调内抛出的异常被捕获并经 `logging`（logger 名 `fbsdk`）记录，不影响 SDK。

@@ -1,6 +1,7 @@
 package fbsdk
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -89,11 +90,45 @@ type panicSpi struct{ recorder }
 
 func (p *panicSpi) OnFrontConnected() { panic("expected callback panic") }
 
+type closeFromCallbackSpi struct {
+	recorder
+	api  *TraderApi
+	done chan struct{}
+}
+
+func (s *closeFromCallbackSpi) OnFrontConnected() {
+	s.api.Close()
+	close(s.done)
+}
+
 func TestCallbackPanicIsRecovered(t *testing.T) {
 	st := &apiState{spiImpl: &panicSpi{}}
 	p := slotNew(st)
 	defer slotFree(p)
 	go_on_front_connected(p)
+}
+
+func TestCloseFromCallback(t *testing.T) {
+	m, err := mockexchange.Start()
+	if err != nil {
+		t.Fatalf("mock 柜台启动失败: %v", err)
+	}
+	defer m.Close()
+
+	api := Create()
+	done := make(chan struct{})
+	api.RegisterSpi(&closeFromCallbackSpi{api: api, done: done})
+	if err := api.Init(m.Addr(), Config{ClientID: "go-close-callback"}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("回调内 Close 超时")
+	}
+	if err := api.ReqQueryAccount(0); !errors.Is(err, ErrClosed) {
+		t.Fatalf("回调内关闭后请求应返回 ErrClosed，得到 %v", err)
+	}
 }
 
 // TestNotInitialized —— 未 Init 的请求返回 ErrNotInitialized。
@@ -214,4 +249,25 @@ func TestCloseIdempotent(t *testing.T) {
 	if err := api.ReqQueryAccount(1); err != ErrClosed {
 		t.Fatalf("关闭后请求应返回 ErrClosed，得到 %v", err)
 	}
+}
+
+// TestConcurrentCloseAndReq —— 请求与 Close 竞争时只返回稳定错误，不发生竞态或崩溃。
+func TestConcurrentCloseAndReq(t *testing.T) {
+	api := Create()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1_000 {
+				err := api.ReqQueryAccount(0)
+				if !errors.Is(err, ErrNotInitialized) && !errors.Is(err, ErrClosed) {
+					t.Errorf("并发请求返回意外错误: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	api.Close()
+	wg.Wait()
 }

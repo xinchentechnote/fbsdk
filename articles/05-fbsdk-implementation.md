@@ -57,6 +57,7 @@ sequenceDiagram
 
 ```rust
 pub struct FbTraderApi {
+    started: bool,                         // 实例是否曾进入启动阶段；一次性门闩
     req_tx: Option<mpsc::Sender<Req>>,  // 请求管道；None 即未 init
     shutdown: Arc<AtomicBool>,           // 关停标志
     io: Option<JoinHandle<()>>,          // IO 线程
@@ -349,7 +350,7 @@ struct SpiBridge {
     c: fb_sdk_spi_t,
 }
 
-// user_data 必须由调用方保活到 join 返回
+// user_data 必须保活到 join/destroy 完成；若在当前回调内 destroy，则保活到回调返回
 unsafe impl Send for SpiBridge {}
 
 impl TraderSpi for SpiBridge {
@@ -520,7 +521,7 @@ let _ = unsafe {
 
 `call_method_unchecked` 返回 `JavaException` 时，异常仍以 pending 状态挂在附加线程。统一的 `with_env` 在每次回调后执行 `exception_check`；若发现异常，先 `exception_describe` 输出 Java 类型与堆栈，再 `exception_clear`。当前策略是“记录并继续后续回调”，不会把一条策略异常污染整条 JNI 回调链。
 
-**句柄是 `long`**：`nativeCreate` 返回 i64，Java 侧一个 `long handle` 存着，native 层自管生死，`release()` 显式释放——不依赖 finalize，也没有 Cleaner 的不确定性。
+**句柄是 `volatile long`**：`nativeCreate` 返回 i64，Java 侧用 `volatile long handle` 存着，native 层自管生死，`release()` 显式释放——不依赖 finalize，也没有 Cleaner 的不确定性。真正的并发内存安全仍由 C 句柄注册表提供；Java 包装对象不应在成员方法尚未返回时被外部丢弃。
 
 ## 05 Python 桥：纯标准库 ctypes，边界设计的验收
 
@@ -607,15 +608,16 @@ def _tramp_trade(self, _user_data, ptr) -> None:
 
 ## 06 Go 桥：cgo 回调与跨语言生命周期
 
-Go 绑定同样复用 `libfbsdk_ffi`，但桥的形态不同：cgo 前导区直接包含权威 `fb_sdk.h`，Go 层提供 `TraderApi` / `Spi`。请求路径把 Go 结构逐字段写入 C POD 后调用 `fb_sdk_req_*`；回报路径由 C 包装函数转入 `//export go_on_*`，再复制成 Go 值交给用户回调。
+Go 绑定同样复用 `libfbsdk_ffi`，但桥的形态不同：cgo 前导区包含随 Go 模块发布的 `fb_sdk.h` 同步副本，Go 层提供 `TraderApi` / `Spi`。请求路径把 Go 结构逐字段写入 C POD 后调用 `fb_sdk_req_*`；回报路径由 C 包装函数转入 `//export go_on_*`，再复制成 Go 值交给用户回调。
 
 Go 指针不能随意长期交给 C 保存，因此 `user_data` 没有直接放 `*apiState`。绑定维护一张 `sync.Map` 槽位表，把状态映射成递增 id，再把 id 写进 `C.malloc` 的 8 字节内存：
 
 ```go
 func slotNew(st *apiState) unsafe.Pointer {
+    p := C.malloc(C.size_t(unsafe.Sizeof(C.int64_t(0))))
+    if p == nil { return nil }
     id := slotSeq.Add(1)
     slotTable.Store(id, st)
-    p := C.malloc(8)
     *(*C.int64_t)(p) = C.int64_t(id)
     return p
 }
@@ -627,7 +629,7 @@ func slotState(p unsafe.Pointer) *apiState {
 }
 ```
 
-这层间接寻址遵守了 cgo 的指针规则：C 只长期持有 C 内存，Go 对象由 Go 容器强引用。`Close` 先让原生 destroy 停机并等待回调线程退出，再释放槽位，因此顺序生命周期是闭合的。
+这层间接寻址遵守了 cgo 的指针规则：C 只长期持有 C 内存，Go 对象由 Go 容器强引用。普通 goroutine 调用 `Close` 时，原生 destroy 先停机并等待回调线程退出，再释放槽位；若从当前 SPI 回调内调用，destroy 先禁止新回调并把 join 交给 reaper，当前 Go 回调已把状态加载为局部引用，随后释放槽位也不会悬垂。
 
 顺序生命周期闭合之后，还要处理并发。Go `TraderApi` 的操作锁负责稳定读取 handle、阻止 Close 后的新调用和让重复 Close 幂等；Rust C ABI 的注册表负责更底层的竞态：请求先取得 `Arc` 再进 `Mutex`，destroy 先从表中摘除令牌，再与已经进入的请求或 join 会合。因此 `Close` 与请求、另一次 `Close` 并发时，最坏只是请求看到已关闭句柄，不会 use-after-free 或 double free。Go 的 race detector 守 Go 状态，Rust 的所有权层守跨 FFI 句柄。
 
@@ -657,7 +659,7 @@ assert ctypes.sizeof(FbTrade) == 80
 assert FbTrade.last_px.offset == 56
 ```
 
-规则一句话：**结构变更必须同步更新，否则 CI 红**。Rust、C、Python 各有布局断言；Go 不再维护第四份 POD 镜像，而是由 cgo 直接包含 `fb_sdk.h`，构建时执行同一组 C 静态断言。不指望人记，指望门禁。布局一致还不等于版本兼容，因此 Python 在加载动态库后再查一次 ABI 版本：
+规则一句话：**结构变更必须同步更新，否则 CI 红**。Rust、C、Python 各有布局断言；Go 不再维护第四份 POD 镜像，而是由 cgo 包含随模块发布的头文件副本，构建时执行同一组 C 静态断言，`make check-header` 再保证副本与权威头文件逐字节一致。不指望人记，指望门禁。布局一致还不等于版本兼容，因此 Python 在加载动态库后再查一次 ABI 版本：
 
 ```python
 native = NativeLib(ctypes.CDLL(str(candidate)))
@@ -668,7 +670,7 @@ if version != enums.ABI_VERSION:
     )
 ```
 
-布局断言防的是“同一版本的结构悄悄错位”，版本探测防的是“绑定误载不兼容动态库”，两道门解决的是两类问题。Go 与 Python 都要求动态库 ABI 与绑定版本精确相等，因此旧版和未来不兼容版都会被拒绝；cgo 又直接消费权威头文件，不再存在手工 POD 镜像漏同步的问题。
+布局断言防的是“同一版本的结构悄悄错位”，版本探测防的是“绑定误载不兼容动态库”，两道门解决的是两类问题。Go 与 Python 都要求动态库 ABI 与绑定版本精确相等，因此旧版和未来不兼容版都会被拒绝；cgo 消费受 `check-header` 门禁约束的头文件副本，不再存在手工 POD 镜像漏同步的问题。
 
 Go 还有一条独立的协议防漂移线：`go/mockexchange` 的回包与 Rust `fcp-proto` 生成的黄金帧逐字节对拍。这能发现 wire 编码变化，却不能替代 C POD 的内存布局检查——线上协议与进程内 ABI 是两层不同的契约。
 
@@ -720,7 +722,7 @@ cargo bench -p fbsdk-rt
 
 ## 09 结尾：SDK 篇章收束
 
-五篇走到这里：协议有了（01–03），SDK 有了（04–05）。策略侧从裸 socket 到 `reqOrderInsert()`，中间的会话管理、按序回报、跨语言桥接全部收进一个 cdylib——一个 Rust 内核，C++、Java、Python、Go 都能接。现有数据表明 C++/Java 桥是纳秒级、Python 桥是微秒级；Go 已完成 cgo 功能与回环测试，但在补齐并发生命周期、ABI 对拍和同口径基准之前，不提前替它下性能与安全结论。
+五篇走到这里：协议有了（01–03），SDK 有了（04–05）。策略侧从裸 socket 到 `reqOrderInsert()`，中间的会话管理、按序回报、跨语言桥接全部收进一个 cdylib——一个 Rust 内核，C++、Java、Python、Go 都能接。现有数据表明 C++/Java 桥是纳秒级、Python 桥是微秒级；Go 已补齐并发生命周期、ABI 门禁与功能回环，但尚无同口径 benchmark，因此不对它的边界成本下性能结论。
 
 下一步轮到柜台本尊：**第 06 篇，柜台的架构设计**——收单、风控、撮合、回报流水线怎么排布，回环那 2.7µs 的另一端长什么样。
 

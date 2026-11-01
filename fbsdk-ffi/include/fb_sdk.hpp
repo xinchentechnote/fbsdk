@@ -100,7 +100,7 @@ public:
         return api;
     }
 
-    /// 销毁实例（CTP 同款）。Release 会停机并等待内部线程退出。
+    /// 销毁实例（CTP 同款）。Release 会停机；非回调线程调用时等待内部线程退出。
     void Release() {
         if (handle_) {
             fb_sdk_destroy(handle_);

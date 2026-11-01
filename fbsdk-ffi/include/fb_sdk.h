@@ -35,6 +35,7 @@ extern "C" {
 #define FB_ERR_PANIC          -99
 
 /* ---- 句柄 ---- */
+/* ABI 形态为 void*，但仅是不透明令牌；调用方不得解引用或做指针运算。 */
 typedef void* fb_sdk_handle;
 
 /* ---- 会话配置 ---- */
@@ -203,7 +204,9 @@ typedef struct fb_trade_qry_rsp {
 } fb_trade_qry_rsp_t;
 FB_SDK_STATIC_ASSERT(sizeof(fb_trade_qry_rsp_t) == 64, "fb_trade_qry_rsp_t ABI");
 
-/* ---- 回调表 ---- */
+/* ---- 回调表 ----
+ * init 会复制表本身；函数指针及 user_data 指向的资源须保持有效，直到 join/destroy
+ * 完成。若在当前回调内 destroy，则至少保持到该回调返回。 */
 typedef struct fb_sdk_spi {
     void *user_data;
     void (*on_front_connected)(void *user_data);

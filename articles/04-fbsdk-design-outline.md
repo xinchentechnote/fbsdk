@@ -62,7 +62,7 @@
 - 错误处理契约：错误码 int32 + `fb_sdk_last_error`（线程局部缓冲 + 明确的有效期约定），errno 风格任何语言都能消费。
 - panic 契约：所有导出函数 catch_unwind 全包裹，panic 绝不跨 FFI（跨了就是 UB），统一转 FB_ERR_PANIC。
 - 版本契约：`fb_sdk_abi_version()` 独立于 crate 版本的 semver，附真实演进史 v1→v2（加查询回调）→v3（加 config）——调用方可运行时探测。
-- 防漂移门禁：C 头文件 `FB_SDK_STATIC_ASSERT`、Rust 侧 `tests/layout.rs`、Python 侧 `fbsdk._ffi` import 时断言三方互为对拍，结构变更任一侧不同步 CI 就红。
+- 防漂移门禁：C 头文件 `FB_SDK_STATIC_ASSERT`、Rust 侧 `tests/layout.rs`、Python 侧 `fbsdk._ffi` import 时断言三方互为对拍；Go 构建复用随包头文件副本，并由 `make check-header` 与权威文件逐字节校验。
 - C++ 侧配套：header-only RAII 封装 `fb_sdk.hpp`（fbsdk namespace、CTP 同款大写驼峰方法名、值语义结构体），展示一段用法即止。
 - Python 侧作为「任何语言拿到头文件就能对接」的活验收：纯标准库 ctypes、零依赖零编译，`ctypes.Structure` / `CFUNCTYPE` 逐字段翻译头文件，加载同一个 cdylib。
 

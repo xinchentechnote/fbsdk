@@ -43,7 +43,7 @@ pub const FB_ERR_SEND_FAILED: c_int = -4;
 /// 内部 panic。
 pub const FB_ERR_PANIC: c_int = -99;
 
-/// SDK 实例句柄（不透明指针）。
+/// SDK 实例句柄。ABI 形态是 `void*`，实现中承载不可解引用、永不复用的非零令牌。
 pub type fb_sdk_handle = *mut std::ffi::c_void;
 
 /// 连接/会话配置（与 C 侧 `fb_sdk_config_t` 布局一致；布局由 `tests/layout.rs` 锁定）。
@@ -99,7 +99,7 @@ pub struct fb_sdk_spi_t {
     >,
 }
 
-/// 内部包装（拥有 FbTraderApi + SPI 函数指针）。
+/// 单个令牌对应的可变生命周期状态。
 struct SdkInner {
     api: Option<FbTraderApi>,
     joining: bool,
@@ -132,9 +132,9 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn new_handle() -> fb_sdk_handle {
-    let Ok(id) = NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-        id.checked_add(1)
-    }) else {
+    let Ok(id) =
+        NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    else {
         return std::ptr::null_mut();
     };
     let shared = Arc::new(SdkState {
@@ -214,7 +214,9 @@ struct SpiBridge {
     c: fb_sdk_spi_t,
 }
 
-// user_data is a C pointer, kept alive until join
+// SAFETY: the bridge is moved to exactly one callback thread. The foreign caller must keep
+// user_data valid until join/destroy has finished, or until the current callback returns when
+// destroy is initiated from that callback.
 unsafe impl Send for SpiBridge {}
 
 impl TraderSpi for SpiBridge {
@@ -384,6 +386,8 @@ pub extern "C" fn fb_sdk_join(h: fb_sdk_handle) {
                 let mut inner = lock_inner(&shared);
                 if inner.joining {
                     if inner.callback_thread == Some(std::thread::current().id()) {
+                        inner.last_error =
+                            "fb_sdk_join 不可在 SPI 回调线程调用；请改用 fb_sdk_destroy".into();
                         log::error!(
                             "fbsdk-ffi: fb_sdk_join must not be called from callback thread"
                         );
@@ -392,13 +396,15 @@ pub extern "C" fn fb_sdk_join(h: fb_sdk_handle) {
                     drop(wait_while_joining(&shared, inner));
                     return;
                 }
-                if let Some(api) = inner.api.as_ref() {
-                    if api.is_callback_thread() {
-                        log::error!(
-                            "fbsdk-ffi: fb_sdk_join must not be called from callback thread"
-                        );
-                        return;
-                    }
+                if inner
+                    .api
+                    .as_ref()
+                    .is_some_and(FbTraderApi::is_callback_thread)
+                {
+                    inner.last_error =
+                        "fb_sdk_join 不可在 SPI 回调线程调用；请改用 fb_sdk_destroy".into();
+                    log::error!("fbsdk-ffi: fb_sdk_join must not be called from callback thread");
+                    return;
                 }
                 let Some(mut api) = inner.api.take() else {
                     return;
@@ -692,6 +698,40 @@ fn with_api(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn empty_spi(user_data: *mut std::ffi::c_void) -> fb_sdk_spi_t {
+        fb_sdk_spi_t {
+            user_data,
+            on_front_connected: None,
+            on_disconnected: None,
+            on_order_confirm: None,
+            on_trade: None,
+            on_cancel_reject: None,
+            on_query_account_rsp: None,
+            on_query_position_rsp: None,
+            on_query_order_rsp: None,
+            on_query_trade_rsp: None,
+        }
+    }
+
+    fn init_handle(h: fb_sdk_handle, addr: &CStr, spi: &fb_sdk_spi_t) -> c_int {
+        let client_id = c"ffi-test";
+        let cfg = fb_sdk_config_t {
+            client_id: client_id.as_ptr(),
+            token: std::ptr::null(),
+            last_report_seq: 0,
+            heart_bt_int: 0,
+            _pad: [0; 6],
+        };
+        fb_sdk_init(h, addr.as_ptr(), &cfg, spi)
+    }
+
+    extern "C" fn destroy_from_callback(user_data: *mut std::ffi::c_void) {
+        fb_sdk_destroy(user_data as fb_sdk_handle);
+    }
 
     #[test]
     fn last_error_roundtrip() {
@@ -752,5 +792,40 @@ mod tests {
             fb_sdk_req_query_account(h as fb_sdk_handle, 0),
             FB_ERR_NULL_HANDLE
         );
+    }
+
+    #[test]
+    fn join_makes_initialized_handle_one_shot() {
+        let h = fb_sdk_create();
+        let addr = c"127.0.0.1:1";
+        let spi = empty_spi(std::ptr::null_mut());
+        assert_eq!(init_handle(h, addr, &spi), FB_OK);
+        fb_sdk_join(h);
+        assert_eq!(init_handle(h, addr, &spi), FB_ERR_ALREADY_INIT);
+        fb_sdk_destroy(h);
+    }
+
+    #[test]
+    fn destroy_from_callback_thread_does_not_deadlock() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std::ffi::CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let h = fb_sdk_create();
+        let mut spi = empty_spi(h);
+        spi.on_front_connected = Some(destroy_from_callback);
+        assert_eq!(init_handle(h, &addr, &spi), FB_OK);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fb_sdk_req_query_account(h, 0) != FB_ERR_NULL_HANDLE {
+            assert!(Instant::now() < deadline, "callback destroy timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
     }
 }

@@ -82,7 +82,7 @@ OrdStatus = enums.OrdStatus
 _log = logging.getLogger("fbsdk")
 
 #: 价格参数：定点 (mantissa, scale) 二元组，或精确的 decimal.Decimal
-PriceLike = Union[FbDecimal, decimal.Decimal, "tuple[int, int]"]
+PriceLike = Union[FbDecimal, decimal.Decimal, int, "tuple[int, int]"]
 
 
 class FbSdkError(RuntimeError):
@@ -100,7 +100,7 @@ def _to_fb_decimal(value: PriceLike) -> FbDecimal:
         return value
     if isinstance(value, tuple):
         m, s = value
-        return FbDecimal(mantissa=int(m), scale=int(s))
+        return FbDecimal(mantissa=m, scale=s)
     if isinstance(value, decimal.Decimal):
         # as_tuple：digits + 十进制指数，精确无损（as_integer_ratio 会约分，分母
         # 不再是 10 的幂，不能用）
@@ -249,7 +249,8 @@ class FbTraderApi:
     def join(self) -> None:
         """停机并等待内部线程退出（主动关停；**不可在回调线程上调用**）。
 
-        断线自动重连下会话不会自然结束，本方法即「结束交易循环」的手段。
+        断线自动重连下会话不会自然结束，本方法即「结束交易循环」的手段；
+        C 层会拒绝回调线程内的调用并记录错误。
         """
         if not self._handle:
             return

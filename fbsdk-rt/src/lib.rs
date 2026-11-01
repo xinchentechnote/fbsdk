@@ -168,8 +168,7 @@ impl FbTraderApi {
                 let conn = Arc::clone(&conn);
                 let shutdown = Arc::clone(&shutdown);
                 move || io_loop(addr, config, hb_secs, conn, evt_tx, &shutdown)
-            })
-        {
+            }) {
             Ok(io) => io,
             Err(e) => {
                 self.shutdown.store(true, Ordering::Release);

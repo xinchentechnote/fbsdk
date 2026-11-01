@@ -89,8 +89,11 @@ Go 绑定已覆盖精确 C ABI 版本探测、错误路径、mock 柜台回环�
 隔离和可选真柜台验收；CI 监听 `go/**` 并执行 `make test`。`TraderApi` 自身协调并发
 `Init` / `Req*` / `Join` / `Close`，Rust 句柄层再负责跨 FFI 的所有权同步。
 
-cgo 直接包含权威 `fb_sdk.h`，因此每次 Go 构建都会执行头文件中的 size/offset 静态断言；
-加载动态库时还要求 `ABIVersion()` 精确匹配，旧版和未来不兼容版都会被拒绝。
+cgo 包含随 Go 模块发布的 `fb_sdk.h` 同步副本，因此每次构建都会执行头文件中的
+size/offset 静态断言；`make check-header` 会将副本与权威头文件逐字节对拍。加载动态库时
+还要求 `ABIVersion()` 精确匹配，旧版和未来不兼容版都会被拒绝。
+Go 目前尚未加入 Rust/C++/Java/Python 的同口径 benchmark；功能与安全测试通过不等同于
+性能结论。
 
 ## 版本
 

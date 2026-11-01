@@ -5,7 +5,7 @@ package fbsdk
 //   CGO_LDFLAGS="-L<fbsdk-ffi cdylib 所在目录>"
 // 仓库内开发用 make test（已自动注入）。
 #cgo LDFLAGS: -lfbsdk_ffi
-#cgo CFLAGS: -I${SRCDIR}/../../fbsdk-ffi/include
+#cgo CFLAGS: -I${SRCDIR}
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -118,9 +118,13 @@ var (
 )
 
 func slotNew(st *apiState) unsafe.Pointer {
+	p := C.malloc(C.size_t(unsafe.Sizeof(C.int64_t(0))))
+	if p == nil {
+		return nil
+	}
 	id := slotSeq.Add(1)
 	slotTable.Store(id, st)
-	p := C.malloc(8) // C 内存：回调可能晚于 Go 对象释放到达前销毁，不传 Go 指针
+	// C 内存：回调可能晚于 Go 对象释放到达前销毁，不传 Go 指针。
 	*(*C.int64_t)(p) = C.int64_t(id)
 	return p
 }
@@ -431,6 +435,9 @@ func (a *TraderApi) Init(addr string, cfg Config) error {
 		heart_bt_int:    C.uint16_t(cfg.HeartBtInt),
 	}
 	a.userData = slotNew(a.state)
+	if a.userData == nil {
+		return errors.New("fbsdk: 分配回调槽位失败")
+	}
 	table := C.make_spi_table(a.userData)
 	rc := C.fb_sdk_init(a.handle, cAddr, &cCfg, &table)
 	if rc != rcOK {
@@ -441,10 +448,10 @@ func (a *TraderApi) Init(addr string, cfg Config) error {
 	return nil
 }
 
-// Join —— 停止 SDK 并等待内部线程退出（不可在 Spi 回调内调用——死锁）。
+// Join —— 停止 SDK 并等待内部线程退出。不可在 Spi 回调内调用；原生层会拒绝并记日志。
 func (a *TraderApi) Join() {
 	a.mu.Lock()
-	if a.closed || a.joined {
+	if a.closed {
 		a.mu.Unlock()
 		return
 	}
@@ -485,7 +492,16 @@ func (a *TraderApi) req(call func(C.fb_sdk_handle) C.int) error {
 	}
 	handle := a.handle
 	a.mu.Unlock()
-	return errFor(call(handle))
+	rc := call(handle)
+	if rc == rcNullHandle {
+		a.mu.Lock()
+		closed := a.closed || a.joined
+		a.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
+	}
+	return errFor(rc)
 }
 
 // ReqOrderInsert —— 下单（SeqNum 自动分配）。

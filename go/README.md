@@ -17,6 +17,8 @@ make build       # 同上，go build ./...
 `CGO_LDFLAGS="-L<cdylib 目录>" go build ...`（仓库内 `make test` 已自动注入）；
 运行期按链接时记录的 install name 加载（cargo 产物为绝对路径，原地可用），
 随包分发时把 `libfbsdk_ffi.dylib/.so` 一并交付或改用 `install -m` 固定目录。
+Go 包内随附 `fb_sdk.h` 同步副本供 cgo 使用；`make test/build` 会先用
+`check-header` 将它与仓库内权威头文件逐字节对拍。
 
 ## 用法
 
@@ -63,19 +65,21 @@ func main() {
 * **断线**：自动重连（指数退避），重连 Logon 携带续传序号；断线期间积压请求作废，
   重连后由调用方重发（`OnDisconnected` 通知）。
 * **查询应答**：可能多条，`IsLast` 标记本批结束。
-* 生命周期：`Create → RegisterSpi → Init →（交易）→ Join/Close`（Close 幂等，
-  释放 Rust 实例与回调槽位；不可在 Spi 回调内调用）。
+* 生命周期：`Create → RegisterSpi → Init →（交易）→ Join/Close`。`Close` 幂等并释放
+  Rust 实例与回调槽位，也可从当前 SPI 回调调用；`Join` 不可在 SPI 回调内调用。
 * **并发边界**：`TraderApi` 会协调同一实例的 `Init` / `Req*` / `Join` / `Close`；
   `Close` 阻止新调用，Rust 句柄注册表保证已进入 C ABI 的调用安全结束。
 * **回调异常**：cgo 跳板统一 `recover` 用户回调 panic 并记录日志，不让 panic 越过边界。
-* **ABI 对拍**：cgo 直接包含权威 `fb_sdk.h`，构建时执行其中的 size/offset 静态断言；
-  运行时要求 `ABIVersion() == 3`，不会放过未来不兼容版本。
+* **ABI 对拍**：cgo 包含随包 `fb_sdk.h`，构建时执行其中的 size/offset 静态断言，
+  `check-header` 保证它与权威文件一致；运行时要求 `ABIVersion() == 3`，不会放过未来不兼容版本。
 
 ## 测试
 
 | 测试 | 内容 |
 |---|---|
 | `TestABIVersion` / `TestNotInitialized` / `TestInitRequiresSpi` | C ABI 契约与错误路径 |
+| `TestCallbackPanicIsRecovered` / `TestCloseFromCallback` | 回调 panic 隔离与回调线程内安全关闭 |
+| `TestConcurrentCloseAndReq` / `TestCloseIdempotent` | 并发请求/关闭与幂等生命周期 |
 | `TestLoopbackOrderFlow` | `mockexchange` 柜台桩回环：登录 → 下单 → 受理确认 + 成交 → 撤单拒绝，逐字段断言 |
 | `TestFramesMatchGolden`（mockexchange） | 桩的回包帧与 Rust fcp-proto 生成的**黄金帧逐字节对拍**（防协议漂移） |
 | `TestLiveAgainstCounter` | **真 counter-app 全链路验收**（受理确认 / 撤单拒绝 0x0020 / 资金查询），需对端运行 |

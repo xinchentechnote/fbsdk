@@ -47,7 +47,7 @@
 - 回调线程与 JVM 的性能细节（本篇第二个干货）：`with_env` 的演进过程——scoped attach 每条回报一对待久 Attach/Detach（µs 级）直接成为回调吞吐瓶颈 → 改为首次 `attach_current_thread_as_daemon` 永久附加（daemon 不阻塞 JVM 退出）→ 之后 `attach_current_thread` 对已附加线程走 TLS 快路径。
 - 回调用扁平原始类型签名（`(JJJJJJJIIIIIIZ)V`）而不是 POJO：JNI 侧免字段 set 样板，Java 侧 `TraderSpi` 收扁平参数、要对象自己包——两边都省，代价只是可读性，用文档补。
 - Java 回调异常：统一 `exception_check` → describe/log → `exception_clear`，不把 pending exception 带进下一次回调。
-- 句柄在 Java 侧是 `long`：native 层自管生命周期，`nativeCreate` / `nativeDestroy` 对称。
+- 句柄在 Java 侧是 `volatile long`：native 层自管生命周期，`nativeCreate` / `nativeDestroy` 对称；包装对象仍不应在成员方法执行中被外部丢弃。
 
 ## 05 Python 桥：纯标准库 ctypes，边界设计的验收
 
@@ -61,14 +61,14 @@
 
 ## 06 Go 桥：cgo 回调与跨语言生命周期
 
-- `sync.Map` 槽位表 + `C.malloc` id 解决 C 长期持有 Go 指针限制；正常 `Close` 先 Join 再释放槽位。
+- `sync.Map` 槽位表 + `C.malloc` id 解决 C 长期持有 Go 指针限制；`Close` 调用原生 destroy（内含停机等待）后再释放槽位，回调线程路径由 reaper 收尾。
 - Go `TraderApi` 操作锁 + Rust 句柄注册表双层协调，`Close` 与请求/另一次 Close 并发不会 UAF 或 double free。
 - Go 回调跳板统一 `recover` 用户 Spi panic 并记录日志。
 - `make test` 覆盖 `-race`、mock 回环与黄金帧；CI 监听 `go/**` 并执行该命令。
 
 ## 07 防漂移：让 ABI 漂移活不过 CI
 
-- `tests/layout.rs`、`fb_sdk.h` 静态断言、`python/tests/test_layout.py` 三侧逐字段对拍；Go cgo 直接包含 `fb_sdk.h`，构建时复用 C 静态断言。
+- Rust `tests/layout.rs`、C `fb_sdk.h` 静态断言、Python `tests/test_layout.py` 三份断言逐字段对拍；Go cgo 包含随包头文件副本，构建时复用 C 静态断言，并由 `check-header` 对拍权威文件。
 - 规则一句话：结构变更必须同步，否则 CI 红——不指望人记，指望门禁。
 - Go 与 Python 都做 ABI 精确版本匹配；未来不兼容 ABI 不会被误接受。黄金帧只锁 wire，不替代内存布局门禁。
 - 基准数据也防漂移：`gen_report_fixture` 生成模板帧 + seq 偏移；Java/C++/Python 基准 setup 做投喂自校验，模板过期基准直接失败退出——**不会静默测错数据**（fcp tag 升级后重新生成即可；Python 侧额外核对首条确认 cl_ord_id）。
@@ -88,7 +88,7 @@
 
 ## 09 结尾：一张表收束 SDK 篇章
 
-- 全系列协议（01–03）+ SDK（04–05）五篇的脉络一句话各自收束；明确 Go 已完成绑定与功能测试，但并发生命周期、ABI 对拍和基准仍待补。
+- 全系列协议（01–03）+ SDK（04–05）五篇的脉络一句话各自收束；明确 Go 已完成并发生命周期、ABI 门禁与功能测试，仅同口径基准仍待补。
 - 预告下一篇：柜台的架构设计（06 篇）。
 - 前作五连链接 + 仓库地址。
 

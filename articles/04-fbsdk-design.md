@@ -219,7 +219,7 @@ FB_SDK_STATIC_ASSERT(sizeof(fb_new_order_t) == 64, "fb_new_order_t ABI");
 
 **版本契约**：`fb_sdk_abi_version()` 返回独立于 crate 的 semver。真实演进史：v1 初版 → v2 增加查询应答回调 → v3 `fb_sdk_init` 增加 config 结构。调用方加载时探测一下，SDK 升级不再靠猜。
 
-还有一道防漂移门禁。Rust 侧的 `#[repr(C)]` 结构和 C 头文件是两个世界，靠什么保证不悄悄走样？答案是**几侧各写一套布局断言、互为对拍**：C 侧 `FB_SDK_STATIC_ASSERT` 锁 sizeof/offsetof，Rust 侧 `tests/layout.rs` 用同样的断言锁 `#[repr(C)]` 结构；Python 绑定在模块 import 时做同样的断言；Go 的 cgo 前导区直接包含权威 `fb_sdk.h`，因此每次 Go 构建也会执行 C 静态断言。结构变化任何一侧不同步，CI 直接红。
+还有一道防漂移门禁。Rust 侧的 `#[repr(C)]` 结构和 C 头文件是两个世界，靠什么保证不悄悄走样？答案是**几侧各写一套布局断言、互为对拍**：C 侧 `FB_SDK_STATIC_ASSERT` 锁 sizeof/offsetof，Rust 侧 `tests/layout.rs` 用同样的断言锁 `#[repr(C)]` 结构；Python 绑定在模块 import 时做同样的断言；Go 包随附一份 `fb_sdk.h` 同步副本，cgo 构建会执行其中的 C 静态断言，`make check-header` 再逐字节对拍权威头文件。结构变化任何一侧不同步，CI 直接红。
 
 最后给 C++ 补一块拼图：header-only 的 RAII 封装 `fb_sdk.hpp`，方法名沿用 CTP 的大写驼峰，用法一段代码说完：
 
@@ -235,7 +235,7 @@ api->Join();
 api->Release();
 ```
 
-而「任何语言拿到头文件就能写对接代码」后来有了两份活的验收：**Python 绑定用纯标准库 ctypes 写成，Go 绑定用 cgo 写成**——Python 逐字段翻译 POD 与回调表，Go 则让 cgo 直接消费同一份头文件，加载的仍是同一个 cdylib。C ABI 边界上没有为任何一门语言开小灶；手工镜像用独立布局断言，能直接包含头文件的绑定则复用权威静态断言。
+而「任何语言拿到头文件就能写对接代码」后来有了两份活的验收：**Python 绑定用纯标准库 ctypes 写成，Go 绑定用 cgo 写成**——Python 逐字段翻译 POD 与回调表，Go 则让 cgo 消费随模块发布、并与权威文件逐字节对拍的头文件副本，加载的仍是同一个 cdylib。C ABI 边界上没有为任何一门语言开小灶；手工镜像用独立布局断言，能直接包含头文件的绑定则复用权威静态断言。
 
 ## 06 结尾：契约已定，下一篇上代码
 

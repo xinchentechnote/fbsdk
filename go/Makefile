@@ -8,13 +8,16 @@ ROOT := $(abspath $(CURDIR)/..)
 export CGO_ENABLED = 1
 export CGO_LDFLAGS = -L$(ROOT)/target/release
 
-.PHONY: build-lib test build
+.PHONY: build-lib check-header test build
+
+check-header:
+	cmp -s fbsdk/fb_sdk.h $(ROOT)/fbsdk-ffi/include/fb_sdk.h
 
 build-lib:
 	cd $(ROOT) && cargo build -p fbsdk-ffi --release
 
-test: build-lib
+test: check-header build-lib
 	go test -race -v ./...
 
-build: build-lib
+build: check-header build-lib
 	go build ./...
