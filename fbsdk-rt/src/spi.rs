@@ -114,7 +114,7 @@ pub struct QueryTradeRspOwned {
 ///
 /// 回调在专用回调线程上执行——阻塞此线程不影响 IO 收发但延迟回报。
 pub trait TraderSpi: Send + 'static {
-    /// TCP 连接建立
+    /// TCP 连接并完成 LogonRsp(SUCCESS)
     fn on_front_connected(&mut self);
     /// 连接断开
     fn on_disconnected(&mut self, _reason: &str);

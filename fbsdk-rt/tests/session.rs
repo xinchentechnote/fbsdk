@@ -6,7 +6,8 @@
 use fbsdk_rt::{FbTraderApi, SdkConfig, TraderSpi};
 use fcp_proto::business::new_order_single::NewOrderSingle;
 use fcp_proto::business::order_confirm::OrderConfirm;
-use fcp_proto::types::{AccountID, ClOrdID, Market, OrdType, SecurityID, Side};
+use fcp_proto::session::logon_rsp::LogonRsp;
+use fcp_proto::types::{AccountID, ClOrdID, Market, OrdType, SecurityID, SessionStatus, Side};
 use fcp_proto::{decode, encode_fastpath_frame, FbSdkMsg, Incoming, SessionMsg};
 use flexbin::limit::Limits;
 use flexbin::{frame, Decimal};
@@ -122,6 +123,19 @@ fn test_config() -> SdkConfig {
     }
 }
 
+fn send_logon_rsp(stream: &mut TcpStream, status: SessionStatus) {
+    let rsp = LogonRsp {
+        session_status: status,
+        trade_date: 20261102,
+        heart_bt_int: 5,
+        account_bindings: Vec::new(),
+        text: (status != SessionStatus::SUCCESS).then_some("logon rejected"),
+    };
+    let mut out = Vec::new();
+    fcp_proto::encode_tlv_frame(0x0047, &rsp, &mut out, false);
+    stream.write_all(&out).unwrap();
+}
+
 #[test]
 fn logon_auth_and_order_confirm_roundtrip() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -145,6 +159,7 @@ fn logon_auth_and_order_confirm_roundtrip() {
             }
             other => panic!("expect logon, got {other:?}"),
         }
+        send_logon_rsp(&mut *fr.stream, SessionStatus::SUCCESS);
 
         // 收到两笔下单请求（fastpath 业务帧）：seq_num 应由 SDK 自动分配为 1、2
         for (want_seq, want_cl_ord_id) in [(1u64, 100000001u64), (2, 100000002)] {
@@ -225,6 +240,7 @@ fn report_gap_requests_resync_then_replays() {
         FrameReader::new(&mut stream)
             .next_of_type(fcp_proto::session::logon::MSG_TYPE)
             .expect("logon frame");
+        send_logon_rsp(&mut stream, SessionStatus::SUCCESS);
 
         // 先发 seq=2（跳过 1，制造缺口）
         let confirm2 = OrderConfirm {
@@ -306,6 +322,7 @@ fn reconnect_resumes_report_seq() {
             Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 0),
             other => panic!("expect logon, got {other:?}"),
         }
+        send_logon_rsp(&mut c1, SessionStatus::SUCCESS);
         let confirm1 = OrderConfirm {
             seq_num: 1,
             cl_ord_id: ClOrdID::new(1),
@@ -327,6 +344,7 @@ fn reconnect_resumes_report_seq() {
             Incoming::Session(SessionMsg::Logon(l)) => assert_eq!(l.last_report_seq, 1),
             other => panic!("expect logon, got {other:?}"),
         }
+        send_logon_rsp(&mut c2, SessionStatus::SUCCESS);
         let confirm2 = OrderConfirm {
             seq_num: 2,
             cl_ord_id: ClOrdID::new(2),
@@ -374,5 +392,41 @@ fn reconnect_resumes_report_seq() {
     );
 
     drop(api);
+    server.join().unwrap();
+}
+
+#[test]
+fn logon_rejection_is_fatal_without_false_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        FrameReader::new(&mut stream)
+            .next_of_type(fcp_proto::session::logon::MSG_TYPE)
+            .expect("logon frame");
+        send_logon_rsp(&mut stream, SessionStatus::AUTH_FAILED);
+        std::thread::sleep(Duration::from_millis(300));
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "认证拒绝后不应自动重连"
+        );
+    });
+
+    let spi = SpySpi::default();
+    let mut api = FbTraderApi::create();
+    api.register_spi(spi.clone());
+    api.init(&addr, test_config()).unwrap();
+    assert!(wait_for(|| {
+        spi.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("logon rejected: status=1"))
+    }));
+    assert!(!spi.has("connected"), "认证失败不得暴露假就绪");
+
+    api.join();
     server.join().unwrap();
 }

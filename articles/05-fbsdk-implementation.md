@@ -176,6 +176,15 @@ if let Some(from) = sync_from {
 
 如果这次只补出了一段连续前缀、后面仍有缺口，之前的 `gap_sync` 计时器会保留；1 秒后仍未补齐，就按新的 `last_applied + 1` 重发。这样 `feed()` 不需要知道超时与网络，补发策略也不会污染序号状态机。
 
+柜台会先发送 `ReportSyncRsp`。状态 0 表示从应答中的实际起点开始补发；状态 5 表示
+ReplayStore 留存窗口已经滑过 SDK 所需序号。后者不能通过跳号或自动重连恢复：当前实现会以
+`on_disconnected` 报告请求起点、实际起点和柜台最大序号，然后 fail-closed 停止内部线程。
+调用方必须先查询/对账，再创建新的 SDK 会话。
+
+连接就绪也以会话而不是 TCP 为边界：SDK 发出 Logon 后等待 `LogonRsp(SUCCESS)`，此后才把
+socket 交给请求写线程并回调 `on_front_connected`。认证/版本/交易日等登录拒绝不会短暂暴露
+假就绪，也不会自动重连死循环，而是通过 `on_disconnected` fail-closed 通知调用方。
+
 三个细节：
 
 - **BTreeMap 是刻意的**：按 key 有序，弹出时永远从 `last_applied + 1` 取，回放天然有序，不需要再排一次；

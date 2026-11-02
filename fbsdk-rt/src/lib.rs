@@ -70,6 +70,7 @@ enum Req {
 enum Evt {
     Connected,
     Disconnected(String),
+    FatalDisconnected(String),
     OrderConfirm(OrderConfirm),
     Trade(Trade),
     CancelReject(CancelReject),
@@ -440,14 +441,10 @@ fn io_loop(
             backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_BACKOFF_MAX_SECS));
             continue;
         }
-        *conn.lock().unwrap() = Some(wstream);
-        log::info!("fbsdk-io: connected to {addr}");
-        let _ = evt_tx.send(Evt::Connected);
-
-        // 重连后缺口仍在 → 主动请求续传
-        if tracker.has_gap() {
-            send_report_sync(tracker.next_needed(), &mut stream);
-        }
+        // 只有收到 LogonRsp(SUCCESS) 后才把连接交给写线程并上报 connected。
+        // 在此之前，业务请求不会落到尚未认证/协商成功的 socket。
+        let mut pending_wstream = Some(wstream);
+        let mut logged_in = false;
 
         // ---------------- 读循环（单条连接） ----------------
         // 接收侧活性：超过宽限未收到任何字节视为会话死亡（半开连接不会自然报错）
@@ -457,6 +454,7 @@ fn io_loop(
         let mut gap_sync: Option<(u64, std::time::Instant)> = None;
         let mut rbuf = Vec::with_capacity(4096);
         let mut reason = String::new();
+        let mut fatal = false;
 
         while !shutdown.load(Ordering::Relaxed) {
             // 读
@@ -477,6 +475,11 @@ fn io_loop(
                         if let Ok(f) = Frame::decode(&raw, &lim) {
                             match decode(&f, &lim) {
                                 Ok(Incoming::Business(b)) => {
+                                    if !logged_in {
+                                        reason = "business message before successful logon".into();
+                                        fatal = true;
+                                        break;
+                                    }
                                     dispatch_biz(
                                         b,
                                         &evt_tx,
@@ -487,6 +490,28 @@ fn io_loop(
                                     if tracker.overflowed {
                                         reason = "report seq gap overflow".into();
                                         break;
+                                    }
+                                }
+                                Ok(Incoming::Session(SessionMsg::LogonRsp(r))) => {
+                                    if r.session_status != fcp_proto::types::SessionStatus::SUCCESS
+                                    {
+                                        reason = format!(
+                                            "logon rejected: status={}, text={}",
+                                            r.session_status.0,
+                                            r.text.unwrap_or("")
+                                        );
+                                        fatal = true;
+                                        break;
+                                    }
+                                    if !logged_in {
+                                        *conn.lock().unwrap() = pending_wstream.take();
+                                        logged_in = true;
+                                        log::info!("fbsdk-io: logged on to {addr}");
+                                        let _ = evt_tx.send(Evt::Connected);
+                                        // 重连后缺口仍在 → 登录成功后主动请求续传。
+                                        if tracker.has_gap() {
+                                            send_report_sync(tracker.next_needed(), &mut stream);
+                                        }
                                     }
                                 }
                                 Ok(Incoming::Session(SessionMsg::QueryAccountRsp(r))) => {
@@ -548,6 +573,20 @@ fn io_loop(
                                         is_last: r.is_last,
                                     }));
                                 }
+                                Ok(Incoming::Session(SessionMsg::ReportSyncRsp(r))) => {
+                                    if let Some(error) = report_sync_failure_reason(
+                                        r.session_status,
+                                        gap_sync
+                                            .map(|(from, _)| from)
+                                            .unwrap_or_else(|| tracker.next_needed()),
+                                        r.from_seq_num,
+                                        r.to_seq_num,
+                                    ) {
+                                        reason = error;
+                                        fatal = true;
+                                        break;
+                                    }
+                                }
                                 Ok(Incoming::Session(_)) => {} // 心跳等
                                 Err(e) => log::warn!("fbsdk-io decode: {e}"),
                             }
@@ -587,6 +626,11 @@ fn io_loop(
         }
 
         *conn.lock().unwrap() = None;
+        if fatal {
+            log::error!("fbsdk-io: {reason}; automatic reconnect disabled");
+            let _ = evt_tx.send(Evt::FatalDisconnected(reason));
+            return;
+        }
         if shutdown.load(Ordering::Relaxed) {
             return; // 主动关停：不发断开事件
         }
@@ -769,6 +813,34 @@ fn send_report_sync(from: u64, stream: &mut TcpStream) {
     let _ = stream.write_all(&out);
 }
 
+/// 将补发应答的失败状态转换为 fail-closed 原因。
+///
+/// 留存窗口不足意味着 SDK 无法证明回报连续性，不能跳过缺口继续交易或自动重连；
+/// 调用方收到断开回调后应先查询/对账，再创建新会话。
+fn report_sync_failure_reason(
+    status: fcp_proto::types::SessionStatus,
+    requested_from: u64,
+    actual_from: Option<u64>,
+    to: Option<u64>,
+) -> Option<String> {
+    if status == fcp_proto::types::SessionStatus::SUCCESS {
+        return None;
+    }
+    if status == fcp_proto::types::SessionStatus::RETENTION_INSUFFICIENT {
+        return Some(format!(
+            "report retention insufficient: requested_from={requested_from}, actual_from={}, to={}; query/reconcile and create a new session",
+            actual_from.unwrap_or(0),
+            to.unwrap_or(0)
+        ));
+    }
+    Some(format!(
+        "report sync rejected: status={}, requested_from={requested_from}, actual_from={}, to={}",
+        status.0,
+        actual_from.unwrap_or(0),
+        to.unwrap_or(0)
+    ))
+}
+
 // ---------------------------------------------------------------- 回调线程
 
 fn cb_loop(
@@ -788,6 +860,11 @@ fn cb_loop(
         match evt {
             Evt::Connected => spi.on_front_connected(),
             Evt::Disconnected(r) => spi.on_disconnected(&r),
+            Evt::FatalDisconnected(r) => {
+                spi.on_disconnected(&r);
+                shutdown.store(true, Ordering::Release);
+                return;
+            }
             Evt::OrderConfirm(c) => spi.on_order_confirm(&c),
             Evt::Trade(t) => spi.on_trade(&t),
             Evt::CancelReject(r) => spi.on_cancel_reject(&r),
@@ -830,6 +907,27 @@ mod tests {
         let (out, sync) = t.feed(1, evt());
         assert!(out.is_empty());
         assert_eq!(sync, None);
+    }
+
+    #[test]
+    fn report_sync_retention_failure_is_fatal() {
+        let reason = report_sync_failure_reason(
+            fcp_proto::types::SessionStatus::RETENTION_INSUFFICIENT,
+            2,
+            Some(7),
+            Some(10),
+        )
+        .unwrap();
+        assert!(reason.contains("requested_from=2"));
+        assert!(reason.contains("actual_from=7"));
+        assert!(reason.contains("to=10"));
+        assert!(report_sync_failure_reason(
+            fcp_proto::types::SessionStatus::SUCCESS,
+            2,
+            Some(2),
+            Some(10),
+        )
+        .is_none());
     }
 
     #[test]

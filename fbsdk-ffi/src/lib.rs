@@ -698,7 +698,9 @@ fn with_api(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use fcp_proto::session::logon_rsp::LogonRsp;
+    use fcp_proto::types::SessionStatus;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -813,6 +815,16 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0_u8; 256];
             let _ = stream.read(&mut buf);
+            let rsp = LogonRsp {
+                session_status: SessionStatus::SUCCESS,
+                trade_date: 20261102,
+                heart_bt_int: 5,
+                account_bindings: Vec::new(),
+                text: None,
+            };
+            let mut out = Vec::new();
+            fcp_proto::encode_tlv_frame(0x0047, &rsp, &mut out, false);
+            stream.write_all(&out).unwrap();
             std::thread::sleep(Duration::from_millis(100));
         });
 

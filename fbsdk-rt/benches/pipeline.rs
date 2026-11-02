@@ -13,7 +13,7 @@ use fcp_proto::business::new_order_single::NewOrderSingle;
 use fcp_proto::business::order_confirm::OrderConfirm;
 use fcp_proto::business::trade::Trade;
 use fcp_proto::types::{AccountID, ClOrdID, Market, OrdType, SecurityID, Side};
-use fcp_proto::{decode, encode_fastpath_frame, FbSdkMsg, Incoming};
+use fcp_proto::{decode, encode_fastpath_frame, FbSdkMsg, Incoming, SessionMsg};
 use flexbin::limit::Limits;
 use flexbin::{frame, Decimal};
 use std::io::{Read, Write};
@@ -189,15 +189,27 @@ fn spawn_echo_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
                     let Ok(f) = frame::Frame::decode(&raw, &lim) else {
                         continue;
                     };
-                    if let Ok(Incoming::Business(FbSdkMsg::NewOrderSingle(nos))) = decode(&f, &lim)
-                    {
-                        report_seq += 1;
-                        let confirm = OrderConfirm {
-                            seq_num: report_seq,
-                            cl_ord_id: nos.cl_ord_id,
-                            ..sample_confirm(report_seq)
-                        };
-                        encode_fastpath_frame(&confirm, &mut out, false);
+                    match decode(&f, &lim) {
+                        Ok(Incoming::Session(SessionMsg::Logon(_))) => {
+                            let rsp = fcp_proto::session::logon_rsp::LogonRsp {
+                                session_status: fcp_proto::types::SessionStatus::SUCCESS,
+                                trade_date: 20261102,
+                                heart_bt_int: 5,
+                                account_bindings: Vec::new(),
+                                text: None,
+                            };
+                            fcp_proto::encode_tlv_frame(0x0047, &rsp, &mut out, false);
+                        }
+                        Ok(Incoming::Business(FbSdkMsg::NewOrderSingle(nos))) => {
+                            report_seq += 1;
+                            let confirm = OrderConfirm {
+                                seq_num: report_seq,
+                                cl_ord_id: nos.cl_ord_id,
+                                ..sample_confirm(report_seq)
+                            };
+                            encode_fastpath_frame(&confirm, &mut out, false);
+                        }
+                        _ => {}
                     }
                 }
                 if !out.is_empty() && stream.write_all(&out).is_err() {
