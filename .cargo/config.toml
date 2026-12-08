@@ -1,6 +1,3 @@
-# git 依赖走系统 git CLI 拉取（fcp 开源前为私有仓库）：
-# - 认证交给系统凭证助手 / git url.insteadOf 改写（CI 注入 XC_READ_TOKEN）
-# - cargo 内置 libgit2 两者都不认，https 拉私有仓库会 403
-# fcp 开源后本文件可移除（保留亦无害）。
+# git 依赖走系统 git CLI 拉取（fcp 已开源；保留以支持本机凭证习惯）。
 [net]
 git-fetch-with-cli = true
